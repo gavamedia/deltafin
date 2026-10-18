@@ -72,6 +72,8 @@ static_assert(offsetof(DeltafinProviderMemoryReportV1, active_bytes) == 32,
               "provider memory report byte fields moved");
 static_assert(sizeof(DeltafinProviderTargetPilotEnableReportV1) == 64,
               "target PILOT enable report ABI v1 layout changed");
+static_assert(sizeof(DeltafinProviderCudaLinkProbeReportV1) == 56,
+              "CUDA link probe report ABI v1 layout changed");
 static_assert(
     offsetof(DeltafinProviderTargetPilotEnableReportV1, reserve_bytes) == 24,
     "target PILOT enable reserve offset changed");
@@ -4290,6 +4292,35 @@ extern "C" int32_t deltafin_provider_free_pinned_v1(
           "provider pinned release requires the selected CUDA provider");
     }
     deltafin::provider_internal::cuda_free_pinned(pointer);
+  });
+}
+
+extern "C" int32_t deltafin_provider_cuda_link_probe_v1(
+    const uint64_t session_handle,
+    DeltafinProviderCudaLinkProbeReportV1* report, char* error,
+    const size_t error_capacity) {
+  return ffi_guard(error, error_capacity, [&] {
+    if (report == nullptr || report->struct_size != sizeof(*report)) {
+      throw std::invalid_argument(
+          "provider CUDA link probe report does not match ABI v1");
+    }
+    const auto session = find_session(session_handle);
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->require_open();
+    if (!session->selected.device.is_cuda()) {
+      throw std::invalid_argument(
+          "provider CUDA link probe requires the selected CUDA provider");
+    }
+    const auto probe = deltafin::provider_internal::cuda_probe_host_to_device(
+        session->selected.device);
+    DeltafinProviderCudaLinkProbeReportV1 produced = {};
+    produced.struct_size = sizeof(produced);
+    produced.abi_version = DELTAFIN_PROVIDER_ABI_VERSION;
+    produced.bursts = probe.bursts;
+    produced.burst_bytes = probe.burst_bytes;
+    produced.pinned_bytes_per_second = probe.pinned_bytes_per_second;
+    produced.pageable_bytes_per_second = probe.pageable_bytes_per_second;
+    *report = produced;
   });
 }
 

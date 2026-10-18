@@ -62,8 +62,8 @@ use crate::program::{
     TargetProgram, WeightDType, WeightStorage,
 };
 use crate::provider::{
-    CUDA_EXPERT_CACHE_MAX_EXPERTS, CudaExpertCachePolicy, NativeProvider, NativeProviderInventory,
-    NativeProviderMemorySnapshot, NativeProviderSession, ProviderTensor,
+    CUDA_EXPERT_CACHE_MAX_EXPERTS, CudaExpertCachePolicy, CudaLinkProbe, NativeProvider,
+    NativeProviderInventory, NativeProviderMemorySnapshot, NativeProviderSession, ProviderTensor,
     TARGET_PILOT_RESERVE_BYTES, TargetExpertBackend, TargetGlobalGroup, TargetSequence,
     TargetSequenceCommit, TargetSequenceLayerPrepare, TargetSequenceMailbox, TargetSequenceMode,
     TargetSequenceStats, TargetStateBoundary, TargetStateBranch,
@@ -1293,7 +1293,13 @@ impl NativeTargetEngine {
         let output_decoder = IncrementalUtf8Decoder::new();
 
         let provider = NativeProviderSession::target(device)?;
+        if matches!(device, Device::Cuda(_)) {
+            report_cuda_link(&provider);
+        }
         let cache_capabilities = provider.memory_snapshot(false)?;
+        if matches!(device, Device::Cuda(_)) {
+            warn_on_small_commit_headroom(cache_capabilities.total_bytes);
+        }
         let cache_host = probe_host_memory();
         let source_layer_bytes = program.int8_stream_layer_bytes()?;
         let spine_cache = configured_spine_cache_plan(
@@ -1802,6 +1808,12 @@ impl NativeTargetEngine {
                 budget.policy.reserve_bytes as f64 / (1_u64 << 30) as f64,
                 residency.resident_layers,
             );
+            if budget.auto_released_experts > 0 {
+                eprintln!(
+                    "[native] CUDA expert cache: auto gave {} experts of VRAM to the spine: below one token's {} routed experts an LRU cache gets no cross-token hits (K3_CUDA_EXPERT_CACHE=N keeps a cache)",
+                    budget.auto_released_experts, CUDA_EXPERT_CACHE_MAX_EXPERTS,
+                );
+            }
         }
 
         // Admit PILOT only after its complete provider-memory reserve has
@@ -5823,9 +5835,77 @@ fn resolve_cuda_expert_tier(configured: Option<&str>) -> Result<bool> {
     }
 }
 
+/// Measure this machine's host->device link once at startup and print it, so
+/// a run's log says what the pinned and pageable upload paths are worth here.
+/// A probe that cannot run is reported and leaves every plan unchanged.
+fn report_cuda_link(provider: &NativeProviderSession) {
+    let gbps = |rate: Option<f64>| {
+        rate.map_or_else(
+            || "unmeasured".to_owned(),
+            |rate| format!("{:.1} GB/s", rate / 1e9),
+        )
+    };
+    match provider.cuda_link_probe() {
+        Ok(CudaLinkProbe {
+            pinned_bytes_per_second,
+            pageable_bytes_per_second,
+        }) => eprintln!(
+            "[native] CUDA link probe: host->device {} from page-locked memory, {} from pageable memory",
+            gbps(pinned_bytes_per_second),
+            gbps(pageable_bytes_per_second),
+        ),
+        Err(error) => eprintln!("[native] CUDA link probe unavailable: {error}"),
+    }
+}
+
+/// Spare commit, beyond the card's own memory, below which a CUDA start warns.
+const CUDA_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
+
+/// Windows charges every device allocation to the system commit (RAM plus
+/// page files) as well, so with a tiny or still-growing page file a CUDA
+/// allocation fails while VRAM is free. Warn at startup instead of leaving a
+/// mid-run out-of-memory unexplained. Other hosts have no such charge.
+fn warn_on_small_commit_headroom(device_total_bytes: Option<u64>) {
+    #[cfg(windows)]
+    {
+        let (Some(memory), Some(device_total)) =
+            (deltafin_sys::memory::system_memory(), device_total_bytes)
+        else {
+            return;
+        };
+        if let Some(text) = commit_headroom_warning(
+            memory.commit_available_bytes,
+            memory.commit_limit_bytes,
+            device_total,
+        ) {
+            eprintln!("[native] {text}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = device_total_bytes;
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn commit_headroom_warning(available: u64, limit: u64, device_total: u64) -> Option<String> {
+    let needed = device_total.saturating_add(CUDA_COMMIT_HEADROOM_BYTES);
+    let gib = |bytes: u64| bytes as f64 / f64::from(1_u32 << 30);
+    (available < needed).then(|| {
+        format!(
+            "warning: Windows has {:.1} GiB of commit left of a {:.1} GiB limit (RAM + page file); CUDA charges the card's {:.1} GiB to it too, so device allocations may fail with VRAM free. Set a fixed page file of at least {:.0} GiB more",
+            gib(available),
+            gib(limit),
+            gib(device_total),
+            gib(needed - available).ceil(),
+        )
+    })
+}
+
 /// Page-locked share of the CUDA host tier. Windows (WDDM) fails device
-/// allocations once the GPU has locked too much host memory: 86 GiB of locked
-/// tier spans ran the reference host out of CUDA memory.
+/// allocations once the GPU has locked too much host memory: on the 255 GB
+/// reference host 53.5 GiB of locked tier spans ran and 86 GiB ran out of
+/// CUDA memory. Neither the commit limit (150 GiB of pageable tier ran) nor
+/// DXGI's non-local budget (218 GB) explains that bound, so it stays a
+/// measured ceiling rather than one derived at startup.
 const DEFAULT_CUDA_TIER_PIN_BYTES: u64 = 32_000_000_000;
 
 fn configured_cuda_tier_pin_bytes() -> Result<u64> {
@@ -8012,14 +8092,28 @@ struct CudaExpertCacheBudget {
     /// Bytes charged into residency's fixed provider costs so the resident
     /// spine prefix can only claim VRAM the expert cache will not use.
     charged_provider_bytes: u64,
+    /// Capacity the envelope allowed but the automatic rule gave to the spine.
+    auto_released_experts: u32,
 }
 
 impl CudaExpertCacheBudget {
+    /// Apply `K3_CUDA_EXPERT_CACHE`. An explicit count is a ceiling on the
+    /// envelope's capacity. `auto` keeps the cache only when it can hold one
+    /// token's whole routed set: the cache admits every miss into one global
+    /// LRU, and the 92 layers run in order, so between two uses of an expert
+    /// on consecutive tokens the rest of the token's ~1,472 entries are
+    /// inserted. A smaller cache evicts every entry before its reuse (0
+    /// cross-token hits measured at 393 entries), while its VRAM as resident
+    /// spine layers made decode 11% faster. A card too small for one token's
+    /// experts (~24 GiB) cannot hold the 54 GB int8 spine either, so the
+    /// released VRAM always finds spine layers to take it.
     fn with_ceiling(self, ceiling: Option<u32>) -> Self {
-        let Some(ceiling) = ceiling else {
-            return self;
+        let full_token = CUDA_EXPERT_CACHE_MAX_EXPERTS;
+        let (capacity, auto_released_experts) = match ceiling {
+            Some(ceiling) => (self.policy.capacity_experts.min(ceiling), 0),
+            None if self.policy.capacity_experts < full_token => (0, self.policy.capacity_experts),
+            None => (self.policy.capacity_experts, 0),
         };
-        let capacity = self.policy.capacity_experts.min(ceiling);
         Self {
             policy: CudaExpertCachePolicy {
                 capacity_experts: capacity,
@@ -8027,6 +8121,7 @@ impl CudaExpertCacheBudget {
             },
             charged_provider_bytes: u64::from(capacity)
                 * crate::experts::K3_EXPERT_SOURCE_BYTES as u64,
+            auto_released_experts,
         }
     }
 }
@@ -8058,6 +8153,7 @@ fn plan_cuda_expert_cache_budget(
             reserve_bytes: 0,
         },
         charged_provider_bytes: 0,
+        auto_released_experts: 0,
     };
     let (Some(total), Some(available)) = (snapshot.total_bytes, snapshot.available_bytes) else {
         // Without trustworthy discrete accounting residency also selects
@@ -8090,6 +8186,7 @@ fn plan_cuda_expert_cache_budget(
             reserve_bytes: reserve,
         },
         charged_provider_bytes: u64::from(capacity) * span,
+        auto_released_experts: 0,
     })
 }
 
@@ -8536,7 +8633,43 @@ mod tests {
         assert_eq!((off.policy.capacity_experts, off.charged_provider_bytes), (0, 0));
         let above = squeezed.with_ceiling(Some(CUDA_EXPERT_CACHE_MAX_EXPERTS));
         assert_eq!(above.policy.capacity_experts, squeezed.policy.capacity_experts);
-        assert_eq!(budget.with_ceiling(None).policy, budget.policy);
+        assert_eq!(
+            budget
+                .with_ceiling(Some(CUDA_EXPERT_CACHE_MAX_EXPERTS))
+                .policy,
+            budget.policy
+        );
+
+        // Auto keeps a cache that holds one token's routed set and releases a
+        // smaller one, whose LRU would evict every entry before its reuse.
+        let auto_large = large.with_ceiling(None);
+        assert_eq!(auto_large.policy, large.policy);
+        assert_eq!(auto_large.auto_released_experts, 0);
+        let auto_small = budget.with_ceiling(None);
+        assert!(budget.policy.capacity_experts < CUDA_EXPERT_CACHE_MAX_EXPERTS);
+        assert_eq!(
+            (
+                auto_small.policy.capacity_experts,
+                auto_small.charged_provider_bytes
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            auto_small.auto_released_experts,
+            budget.policy.capacity_experts
+        );
+        assert_eq!(auto_small.policy.reserve_bytes, budget.policy.reserve_bytes);
+        assert_eq!(starved.with_ceiling(None).auto_released_experts, 0);
+    }
+
+    #[test]
+    fn commit_headroom_warns_only_below_the_card_plus_headroom() {
+        let gib = 1_u64 << 30;
+        assert!(commit_headroom_warning(200 * gib, 270 * gib, 16 * gib).is_none());
+        assert!(commit_headroom_warning(24 * gib, 270 * gib, 16 * gib).is_none());
+        let text = commit_headroom_warning(20 * gib, 64 * gib, 16 * gib).unwrap();
+        assert!(text.contains("20.0 GiB of commit left"), "{text}");
+        assert!(text.contains("at least 4 GiB more"), "{text}");
     }
 
     #[test]

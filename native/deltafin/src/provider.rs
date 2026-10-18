@@ -425,6 +425,26 @@ struct CudaCacheConfigureRequestV1 {
 }
 
 #[repr(C)]
+struct CudaLinkProbeReportV1 {
+    struct_size: u32,
+    abi_version: u32,
+    burst_bytes: u64,
+    pinned_bytes_per_second: f64,
+    pageable_bytes_per_second: f64,
+    bursts: u32,
+    reserved0: u32,
+    reserved: [u64; 2],
+}
+
+/// Startup measurement of the CUDA host->device link, in bytes per second.
+/// `None` is a source the probe could not measure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CudaLinkProbe {
+    pub(crate) pinned_bytes_per_second: Option<f64>,
+    pub(crate) pageable_bytes_per_second: Option<f64>,
+}
+
+#[repr(C)]
 struct CudaCacheConfigureReportV1 {
     struct_size: u32,
     abi_version: u32,
@@ -1995,6 +2015,12 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn deltafin_provider_cuda_link_probe_v1(
+        session: u64,
+        report: *mut CudaLinkProbeReportV1,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
     fn deltafin_provider_cuda_cache_configure_v1(
         request: *const CudaCacheConfigureRequestV1,
         report: *mut CudaCacheConfigureReportV1,
@@ -3510,6 +3536,45 @@ impl NativeProviderSession {
 
     pub fn device(&self) -> Device {
         self.inner.device
+    }
+
+    /// Measure the CUDA host->device link from page-locked and from pageable
+    /// memory (well under a second). Off CUDA this is refused.
+    pub(crate) fn cuda_link_probe(&self) -> Result<CudaLinkProbe> {
+        if !matches!(self.inner.device, Device::Cuda(_)) {
+            return Err(DeltafinError::new(
+                "the CUDA link probe requires a CUDA provider session",
+            ));
+        }
+        let mut report = CudaLinkProbeReportV1 {
+            struct_size: size_of::<CudaLinkProbeReportV1>() as u32,
+            abi_version: ABI_VERSION,
+            burst_bytes: 0,
+            pinned_bytes_per_second: 0.0,
+            pageable_bytes_per_second: 0.0,
+            bursts: 0,
+            reserved0: 0,
+            reserved: [0; 2],
+        };
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: the session handle is retained by `self`; report and error
+        // stay writable for their declared sizes during this synchronous call.
+        let status = unsafe {
+            deltafin_provider_cuda_link_probe_v1(
+                self.inner.handle,
+                &mut report,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(ffi_error("native CUDA link probe", &error));
+        }
+        let measured = |rate: f64| (rate.is_finite() && rate > 0.0).then_some(rate);
+        Ok(CudaLinkProbe {
+            pinned_bytes_per_second: measured(report.pinned_bytes_per_second),
+            pageable_bytes_per_second: measured(report.pageable_bytes_per_second),
+        })
     }
 
     /// Query live provider memory. `trim_unused` is an exceptional pressure
@@ -8747,6 +8812,7 @@ mod tests {
             TARGET_SEQUENCE_CAPTURE_DSPARK | TARGET_SEQUENCE_FULL_COMMIT_ONLY,
             3
         );
+        assert_eq!(size_of::<CudaLinkProbeReportV1>(), 56);
         assert_eq!(size_of::<MemoryRequestV1>(), 64);
         assert_eq!(size_of::<MemoryReportV1>(), 104);
         assert_eq!(std::mem::offset_of!(MemoryReportV1, active_bytes), 32);

@@ -199,3 +199,72 @@ the CUDA MoE kernel is on the critical path.
 2. §1 steps 2–3.
 3. §4.
 4. §2, §5, §6 as measurements justify.
+5. §9: startup probes done; `deltafin calibrate` next, starting with the locked tier share.
+
+---
+
+## 9. Machine calibration
+
+The levers above are measured on one Windows host with a 16 GB card. Several of them (§1's cache-or-spine split, the
+host tier's locked share, §2, §3) turn on the machine, so their defaults should follow the machine too.
+
+### What Strata does
+
+- **Startup probes, every start.** `probe_pcie_h2d_gbps` copies 4 × 256 MiB from pinned memory and keeps the fastest
+  burst: a disturbance only ever slows a correctly timed copy. The PCIe share of the missed experts scales with it
+  (`pcie_frac_for_gbps`). On a hybrid CPU, `measure_pool_affinity` times the pack's own experts on all cores against
+  P-cores only. A short cold read probe catches drives too slow for direct I/O.
+- **Online refinement.** `PcieAuto` re-derives the PCIe share from the CPU pool's measured rate after 48, 96 and 96
+  more windows, in 0.05 steps, then stops, so noise cannot keep moving it.
+- **Offline calibration** (`setup --calibrate`, `tools/calibrate.py`, 15–30 minutes). Settings that a running engine
+  can switch are swept inside one engine, 3 rounds in alternating order, median per value. Settings that need a restart
+  are measured once per start, and a start that fails counts as a losing candidate. A winner is kept only if it beats the
+  default by more than 3 % in an interleaved re-measurement; the adaptive tier is measured with 512-token answers
+  because it takes that long to settle. Results are saved under a hardware key (GPU, VRAM, CPU, RAM, model, context)
+  and reapplied on reinstall; a setting that did not win goes back to the default, so an old choice never lingers.
+
+Deltafin already has the measuring half (`deltafin benchmark`: interleaved arms, exact-output oracle, durable
+evidence) but nothing chooses, saves or reapplies a winner, and it had no startup probes.
+
+### Implemented: startup rules and probes
+
+- **Cache or spine** (`K3_CUDA_EXPERT_CACHE=auto`). The cache is one global admit-all LRU and the 92 layers run in
+  order, so between two uses of an expert on consecutive tokens the rest of the token's ~1,472 entries are inserted. A
+  cache smaller than that evicts every entry before its reuse; `auto` now keeps the cache only when the envelope holds
+  the full 1,472 and otherwise gives the VRAM to the spine. A card too small for one token's experts (~24 GiB) cannot
+  hold the 54 GB int8 spine either, so the released VRAM always finds spine layers. On the reference host the default
+  start now plans 0 experts and 11 resident spine layers, identical to the measured `=0` arm, with byte-identical
+  output. A 48–96 GB card keeps its cache. Only the small-card branch is measured; the large-card branch is the
+  unchanged old behaviour.
+- **Link probe** (new ABI `deltafin_provider_cuda_link_probe_v1`): Strata's best-of-4 bursts of 256 MiB, from pinned
+  and from pageable memory, printed at every CUDA start (~0.3 s). Reference host: **33.8 GB/s pinned, 8.8 GB/s
+  pageable**. It is diagnostic for now; no plan reads it yet.
+- **Commit warning.** Windows charges every device allocation to the system commit as well (Strata issue #60: with a
+  small or still-growing page file a CUDA allocation fails with VRAM free). A CUDA start warns when the free commit is
+  below the card's memory plus 8 GiB.
+
+### The locked-tier bound is not commit
+
+The 86 GiB OOM of §1 was first blamed on the commit limit. The logs rule that out: a 150 GiB tier with 30 GiB locked
+ran, and only the run with all 86.5 GiB locked failed. Sampling the Windows GPU counters during a new 70 GB arm:
+
+| Measured | Value |
+|---|---|
+| Locked tier reached | 53.5 GiB (3,274 spans), **no failure**, output byte-identical |
+| GPU process "Shared Usage" | grew with the locked tier, to 60.3 GB |
+| Dedicated VRAM | +3.9 MB per GB locked (10.96 → 11.12 GB over 50 GB), ~4 GB headroom left |
+| DXGI non-local budget | 218.6 GB |
+
+So page-locked host memory is counted as the GPU's shared memory, but neither the commit limit, nor the non-local
+budget, nor VRAM headroom explains a bound between 53.5 and 86.5 GiB. `K3_CUDA_EXPERT_TIER_PIN_GB` stays a measured
+ceiling (default 32) and is the first candidate for the offline calibration below.
+
+### Plan: `deltafin calibrate`
+
+Built on `deltafin benchmark`, with Strata's rules (alternating order, median, 3 % margin, hardware key, defaults
+restored, a failed start loses) and Deltafin's exact-output oracle on every arm. Every Deltafin knob is read at startup,
+so every value costs a start: ~5–6 min per 24-token run on the reference host, ~17 min for a 96-token tier run.
+Candidates, in order: the locked tier share (bisect 32 → 86 GB, ~1.7 h), `K3_SPINE_READ_THREADS` and
+`K3_GEMV_THREADS` (~1–1.5 h each). Run-to-run noise on one setting reached 7 % (11.81 vs 12.60 s/token), above the 3 %
+margin, so fewer rounds would pick noise. Switching knobs inside a running engine, as Strata's `strata_tune` does,
+would save the ~2 min of load and first token per run.

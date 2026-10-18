@@ -76,6 +76,22 @@ void* cuda_alloc_pinned(std::size_t alignment, std::size_t bytes,
 void cuda_free_pinned(void* pointer) noexcept;
 
 /*
+ * Host->device bandwidth of this machine's link, measured at startup: the same
+ * bytes copied from page-locked and from pageable host memory. Each source is
+ * copied as several bursts and the fastest burst is the figure, because a
+ * disturbance (a link still in a low-power state, other DMA) only ever slows a
+ * correctly timed copy. A rate of zero means that source could not be measured.
+ */
+struct CudaLinkProbe {
+  double pinned_bytes_per_second = 0.0;
+  double pageable_bytes_per_second = 0.0;
+  std::uint64_t burst_bytes = 0;
+  std::uint32_t bursts = 0;
+};
+
+[[nodiscard]] CudaLinkProbe cuda_probe_host_to_device(const at::Device& device);
+
+/*
  * True once this process has handed out at least one pinned slab for the given
  * arena, so a borrowed reader-arena view can be marked pinned and its H2D copy
  * becomes a direct DMA instead of a staged pageable transfer. The spine and

@@ -1782,6 +1782,29 @@ int32_t deltafin_provider_free_pinned_v1(
     char* error,
     size_t error_capacity);
 
+/*
+ * Startup measurement of the CUDA host->device link: bytes per second from
+ * page-locked and from pageable host memory, each the fastest of `bursts`
+ * copies of `burst_bytes`. A rate of zero means that source could not be
+ * measured; the call itself fails only for an invalid request.
+ */
+typedef struct DeltafinProviderCudaLinkProbeReportV1 {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  uint64_t burst_bytes;
+  double pinned_bytes_per_second;
+  double pageable_bytes_per_second;
+  uint32_t bursts;
+  uint32_t reserved0;
+  uint64_t reserved[2];
+} DeltafinProviderCudaLinkProbeReportV1;
+
+int32_t deltafin_provider_cuda_link_probe_v1(
+    uint64_t session,
+    DeltafinProviderCudaLinkProbeReportV1* report,
+    char* error,
+    size_t error_capacity);
+
 int32_t deltafin_provider_tensor_upload_f32_v1(
     const DeltafinProviderTensorUploadF32V1* request,
     DeltafinProviderTensorReportV1* report,

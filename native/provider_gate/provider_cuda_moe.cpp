@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1542,6 +1543,91 @@ CudaProviderMemorySnapshot cuda_provider_memory_snapshot(
         "CUDA allocator trimming is unavailable in this provider build");
   }
   return {};
+}
+
+#endif
+
+#if defined(DELTAFIN_HAVE_CUDA_PROVIDER_V1)
+
+// Four 256 MiB bursts per source, timed on the host between two stream
+// synchronizes: a pinned burst takes ~7 ms at 36 GB/s, so the synchronize
+// around it hardly matters, and host timing also brackets the pageable copy,
+// which the driver stages synchronously. The whole probe takes well under a
+// second, so every start can afford it.
+CudaLinkProbe cuda_probe_host_to_device(const at::Device& device) {
+  if (!device.is_cuda() || !device.has_index()) {
+    throw std::invalid_argument(
+        "CUDA link probe requires an indexed CUDA device");
+  }
+  constexpr std::size_t kBurstBytes = std::size_t{256} << 20;
+  constexpr std::uint32_t kBursts = 4;
+  at::globalContext().lazyInitDevice(at::kCUDA);
+  const c10::cuda::CUDAGuard guard(device);
+  CudaLinkProbe result;
+  result.burst_bytes = kBurstBytes;
+  result.bursts = kBursts;
+  void* target = nullptr;
+  if (cudaMalloc(&target, kBurstBytes) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return result;
+  }
+  cudaStream_t stream = nullptr;
+  if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) !=
+      cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    cudaFree(target);
+    return result;
+  }
+  // The fastest of the bursts after one untimed warm-up copy (context up,
+  // copy engine primed, pages faulted in); zero when any copy fails.
+  const auto fastest = [&](const void* source) -> double {
+    if (cudaMemcpyAsync(target, source, kBurstBytes, cudaMemcpyHostToDevice,
+                        stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return 0.0;
+    }
+    double best = 0.0;
+    for (std::uint32_t burst = 0; burst < kBursts; ++burst) {
+      const auto start = std::chrono::steady_clock::now();
+      if (cudaMemcpyAsync(target, source, kBurstBytes, cudaMemcpyHostToDevice,
+                          stream) != cudaSuccess ||
+          cudaStreamSynchronize(stream) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        return 0.0;
+      }
+      const std::chrono::duration<double> elapsed =
+          std::chrono::steady_clock::now() - start;
+      if (elapsed.count() > 0.0) {
+        best = std::max(best, static_cast<double>(kBurstBytes) / elapsed.count());
+      }
+    }
+    return best;
+  };
+  void* pinned = nullptr;
+  if (cudaMallocHost(&pinned, kBurstBytes) == cudaSuccess) {
+    std::memset(pinned, 0x5a, kBurstBytes);
+    result.pinned_bytes_per_second = fastest(pinned);
+    cudaFreeHost(pinned);
+  } else {
+    static_cast<void>(cudaGetLastError());
+  }
+  {
+    std::vector<std::uint8_t> pageable(kBurstBytes, std::uint8_t{0x5a});
+    result.pageable_bytes_per_second = fastest(pageable.data());
+  }
+  cudaStreamDestroy(stream);
+  cudaFree(target);
+  return result;
+}
+
+#else
+
+CudaLinkProbe cuda_probe_host_to_device(const at::Device& device) {
+  if (!device.is_cuda()) {
+    throw std::invalid_argument("CUDA link probe requires a CUDA device");
+  }
+  throw std::runtime_error("the CUDA link probe is unavailable in this provider build");
 }
 
 #endif
