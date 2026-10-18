@@ -849,6 +849,7 @@ pub struct NativeEngineStatus<'a> {
     pub expert_pin_resident_bytes: u64,
     pub expert_pin_hits: u64,
     pub expert_pin_served_bytes: u64,
+    pub expert_pin_hooked_experts: u64,
     pub expert_cpu_threads: usize,
     pub speculative_max_drafts: usize,
     pub qwen_state: QwenRuntimeState,
@@ -1243,6 +1244,9 @@ impl NativeTargetEngine {
         let expert_cpu_threads = configured_expert_cpu_threads()?;
         let speculative_max_drafts = configured_speculative_max_drafts()?;
         let complete_expert_union = configured_complete_expert_union()?;
+        let cuda_expert_cache_ceiling = configured_cuda_expert_cache_ceiling()?;
+        let cuda_expert_tier = configured_cuda_expert_tier()?;
+        let cuda_tier_pin_bytes = configured_cuda_tier_pin_bytes()?;
 
         // Resolve the root once. All subordinate paths derive from this stable
         // absolute spelling instead of repeating current-directory lookups.
@@ -1407,16 +1411,31 @@ impl NativeTargetEngine {
         // authoritative read. The automatic default sizes the budget to
         // exactly the qualifying roster, capped by live free memory minus a
         // reserved headroom — thin history or a tight host resolves to off.
-        // CUDA keeps its provider-owned device cache, so the host tier is
-        // limited to the scattered-span backends.
+        // CUDA keeps its provider-owned device cache; there the host tier is
+        // opt-in (K3_CUDA_EXPERT_TIER) and its spans upload in place of reads.
         let expert_heat = ExpertHeat::open(&model_root, config.expert_heat);
         let expert_pin_budget_bytes = match config.expert_pin_bytes {
             Some(bytes) => bytes,
-            None => resolve_auto_pin_budget(
-                expert_heat.snapshot(),
-                experts.layout().expert_span_bytes(),
-                probe_host_memory().available_bytes,
-            ),
+            None => {
+                let automatic = resolve_auto_pin_budget(
+                    expert_heat.snapshot(),
+                    experts.layout().expert_span_bytes(),
+                    probe_host_memory().available_bytes,
+                );
+                // On CUDA only the page-locked part of the tier pays: a
+                // pageable span uploads through a synchronous staged copy and
+                // displaces file cache the spine and other experts rely on
+                // (measured slower than no tier at 180 GiB, ~4% faster at a
+                // fully locked 30 GiB on a 255 GB host).
+                if matches!(
+                    expert_backend,
+                    ResolvedExpertBackend::Cuda | ResolvedExpertBackend::CudaAuto
+                ) {
+                    automatic.min(cuda_tier_pin_bytes)
+                } else {
+                    automatic
+                }
+            }
         };
         // The tier is sized and charged only after residency and the Qwen
         // drafter are chosen (see the admission below), so a pin budget can
@@ -1425,7 +1444,13 @@ impl NativeTargetEngine {
             && matches!(
                 expert_backend,
                 ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
-            ))
+            )
+            || expert_pin_budget_bytes > 0
+                && matches!(
+                    expert_backend,
+                    ResolvedExpertBackend::Cuda | ResolvedExpertBackend::CudaAuto
+                )
+                && cuda_expert_tier)
         .then(|| {
             ExpertPinTier::plan(
                 expert_heat.snapshot(),
@@ -1475,6 +1500,9 @@ impl NativeTargetEngine {
             .map_or(true, |value| value != "0")
             .then(|| make_pinned_hooks(1))
             .flatten();
+        // Host-tier spans on CUDA take the same page-locked allocation, so a
+        // tier hit uploads as a direct DMA instead of a synchronous staged copy.
+        let cuda_tier_hooks = cuda_expert_hooks.clone();
         let mut expert_reader = Reader::with_arena_capacity_and_hooks(
             expert_reader_workers,
             EXPERT_ARENA_SLOTS,
@@ -1622,7 +1650,8 @@ impl NativeTargetEngine {
             provider_memory_snapshot,
             fixed.provider_bytes,
             provider_layer_bytes.iter().copied().max().unwrap_or(0),
-        );
+        )
+        .map(|budget| budget.with_ceiling(cuda_expert_cache_ceiling));
         let fixed = match &cuda_expert_cache {
             Some(budget) => FixedCosts {
                 host_bytes: fixed.host_bytes,
@@ -1747,6 +1776,8 @@ impl NativeTargetEngine {
         } else {
             spine_reader_workers
         };
+        let expert_pin_tier = expert_pin_tier
+            .map(|tier| tier.with_span_hooks(cuda_tier_hooks, cuda_tier_pin_bytes));
         let mut spine_pipeline = SpinePipeline::with_resident_prefix_and_hooks(
             spine_reader_workers,
             SPINE_ARENA_SLOTS,
@@ -1922,6 +1953,10 @@ impl NativeTargetEngine {
             expert_pin_served_bytes: self.expert_pin_tier.as_ref().map_or(0, |tier| {
                 tier.hits().saturating_mul(tier.span_bytes() as u64)
             }),
+            expert_pin_hooked_experts: self
+                .expert_pin_tier
+                .as_ref()
+                .map_or(0, ExpertPinTier::hooked_experts),
             expert_cpu_threads: self.expert_cpu_threads,
             speculative_max_drafts: self.speculative_max_drafts,
             qwen_state: self.qwen.state,
@@ -1974,13 +2009,14 @@ impl NativeTargetEngine {
             ));
         }
         if self.expert_pin_tier.is_some()
-            && !matches!(
+            && matches!(
                 self.expert_backend,
-                ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
+                ResolvedExpertBackend::Cuda | ResolvedExpertBackend::CudaAuto
             )
+            && self.experts.layout() != ExpertStorageLayout::RawV1
         {
             return Err(DeltafinError::new(
-                "the learned expert pin tier is limited to the scattered-span backends",
+                "the learned expert pin tier on CUDA requires raw-v1 expert spans",
             ));
         }
         let prefetch_expected = self.experts.lazy_missing_files() == 0
@@ -5766,6 +5802,86 @@ fn configured_complete_expert_union() -> Result<bool> {
     resolve_complete_expert_union(configured.as_deref())
 }
 
+fn configured_cuda_expert_tier() -> Result<bool> {
+    let configured = std::env::var_os("K3_CUDA_EXPERT_TIER")
+        .map(|raw| {
+            raw.into_string().map_err(|_| {
+                DeltafinError::new("K3_CUDA_EXPERT_TIER must be valid UTF-8 and on or off")
+            })
+        })
+        .transpose()?;
+    resolve_cuda_expert_tier(configured.as_deref())
+}
+
+/// Opt-in while it is measured: the learned host-RAM tier on the CUDA path,
+/// whose spans upload in place of disk reads.
+fn resolve_cuda_expert_tier(configured: Option<&str>) -> Result<bool> {
+    match configured.map(str::trim) {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(_) => Err(DeltafinError::new("K3_CUDA_EXPERT_TIER must be on or off")),
+    }
+}
+
+/// Page-locked share of the CUDA host tier. Windows (WDDM) fails device
+/// allocations once the GPU has locked too much host memory: 86 GiB of locked
+/// tier spans ran the reference host out of CUDA memory.
+const DEFAULT_CUDA_TIER_PIN_BYTES: u64 = 32_000_000_000;
+
+fn configured_cuda_tier_pin_bytes() -> Result<u64> {
+    let configured = std::env::var_os("K3_CUDA_EXPERT_TIER_PIN_GB")
+        .map(|raw| {
+            raw.into_string().map_err(|_| {
+                DeltafinError::new("K3_CUDA_EXPERT_TIER_PIN_GB must be valid UTF-8 and a decimal GB value")
+            })
+        })
+        .transpose()?;
+    resolve_cuda_tier_pin_bytes(configured.as_deref())
+}
+
+fn resolve_cuda_tier_pin_bytes(configured: Option<&str>) -> Result<u64> {
+    let Some(raw) = configured.map(str::trim) else {
+        return Ok(DEFAULT_CUDA_TIER_PIN_BYTES);
+    };
+    raw.parse::<f64>()
+        .ok()
+        .filter(|gb| gb.is_finite() && *gb >= 0.0 && *gb <= 4096.0)
+        .map(|gb| (gb * 1e9) as u64)
+        .ok_or_else(|| {
+            DeltafinError::new("K3_CUDA_EXPERT_TIER_PIN_GB must be a decimal GB value in 0..=4096")
+        })
+}
+
+fn configured_cuda_expert_cache_ceiling() -> Result<Option<u32>> {
+    let configured = std::env::var_os("K3_CUDA_EXPERT_CACHE")
+        .map(|raw| {
+            raw.into_string().map_err(|_| {
+                DeltafinError::new("K3_CUDA_EXPERT_CACHE must be valid UTF-8: auto or an expert count")
+            })
+        })
+        .transpose()?;
+    resolve_cuda_expert_cache_ceiling(configured.as_deref())
+}
+
+/// `auto` (or unset) keeps the VRAM-envelope capacity; a count is a ceiling
+/// on it. VRAM the ceiling leaves unused flows to resident spine layers,
+/// because the budget is charged before residency selection runs.
+fn resolve_cuda_expert_cache_ceiling(configured: Option<&str>) -> Result<Option<u32>> {
+    match configured.map(str::trim) {
+        None | Some("auto") => Ok(None),
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|count| *count <= CUDA_EXPERT_CACHE_MAX_EXPERTS)
+            .map(Some)
+            .ok_or_else(|| {
+                DeltafinError::new(format!(
+                    "K3_CUDA_EXPERT_CACHE must be auto or an expert count in 0..={CUDA_EXPERT_CACHE_MAX_EXPERTS}"
+                ))
+            }),
+    }
+}
+
 fn resolve_complete_expert_union(configured: Option<&str>) -> Result<bool> {
     match configured.map(str::trim) {
         None | Some("1") => Ok(true),
@@ -6808,11 +6924,6 @@ fn finish_expert_mailbox(
                     "CUDA expert planning cannot share the scattered host-prefetch path",
                 ));
             }
-            if expert_pin_tier.is_some() {
-                return Err(DeltafinError::new(
-                    "CUDA expert planning cannot share the pinned host-span tier",
-                ));
-            }
             let planning_started = profile.as_ref().map(|_| Instant::now());
             let plan = sequence.plan_expert_tile(
                 mailbox,
@@ -6834,35 +6945,65 @@ fn finish_expert_mailbox(
                     .saturating_add((tile.expert_ids().len() as u64).saturating_sub(misses));
             }
             let read_started = profile.as_ref().map(|_| Instant::now());
-            let misses = if plan.missing_experts().is_empty() {
+            // Misses the host tier holds upload straight from their spans;
+            // only the rest are read. Both stay in canonical miss order.
+            let layer = mailbox.layer_index();
+            let tier_spans: Vec<Option<Arc<PageAlignedSpan>>> = plan
+                .missing_experts()
+                .iter()
+                .map(|&expert| expert_pin_tier.and_then(|tier| tier.lookup(layer, expert)))
+                .collect();
+            let streamed: Vec<u16> = plan
+                .missing_experts()
+                .iter()
+                .zip(&tier_spans)
+                .filter_map(|(&expert, span)| span.is_none().then_some(expert))
+                .collect();
+            let misses = if streamed.is_empty() {
                 None
             } else {
-                let batch = experts.read_union(
-                    expert_reader,
-                    mailbox.layer_index(),
-                    plan.missing_experts(),
-                )?;
-                if batch.layer() != mailbox.layer_index()
-                    || batch.expert_ids() != plan.missing_experts()
+                let batch = experts.read_union(expert_reader, layer, &streamed)?;
+                if batch.layer() != layer
+                    || batch.expert_ids() != streamed.as_slice()
                     || batch.layout() != ExpertStorageLayout::RawV1
                 {
                     return Err(DeltafinError::new(
                         "CUDA expert-plan reader returned a stale layer, miss set, or layout",
                     ));
                 }
+                promote_from_batch(expert_pin_tier, layer, &batch);
                 Some(batch)
             };
             add_profile_elapsed(profile.as_deref_mut(), read_started, |profile| {
                 &mut profile.authoritative_expert_read_prefetch_ns
             });
             let kernel_started = profile.as_ref().map(|_| Instant::now());
-            sequence.finish_planned_expert_tile(
-                mailbox,
-                plan,
-                misses
+            if tier_spans.iter().all(Option::is_none) {
+                sequence.finish_planned_expert_tile(
+                    mailbox,
+                    plan,
+                    misses
+                        .as_ref()
+                        .map_or(&[][..], |batch| batch.buffers().other()),
+                )?;
+            } else {
+                let span_bytes = experts.layout().expert_span_bytes();
+                let streamed_bytes = misses
                     .as_ref()
-                    .map_or(&[][..], |batch| batch.buffers().other()),
-            )?;
+                    .map_or(&[][..], |batch| batch.buffers().other());
+                let mut next_streamed = streamed_bytes.chunks_exact(span_bytes);
+                let spans = tier_spans
+                    .iter()
+                    .map(|span| match span {
+                        Some(span) => Some(&span[..]),
+                        None => next_streamed.next(),
+                    })
+                    .collect::<Option<Vec<&[u8]>>>()
+                    .ok_or_else(|| {
+                        DeltafinError::new("CUDA expert-plan streamed misses ran short")
+                    })?;
+                sequence.finish_planned_expert_tile_spans(mailbox, plan, &spans)?;
+            }
             add_profile_elapsed(profile.as_deref_mut(), kernel_started, |profile| {
                 &mut profile.expert_kernel_ns
             });
@@ -7873,6 +8014,23 @@ struct CudaExpertCacheBudget {
     charged_provider_bytes: u64,
 }
 
+impl CudaExpertCacheBudget {
+    fn with_ceiling(self, ceiling: Option<u32>) -> Self {
+        let Some(ceiling) = ceiling else {
+            return self;
+        };
+        let capacity = self.policy.capacity_experts.min(ceiling);
+        Self {
+            policy: CudaExpertCachePolicy {
+                capacity_experts: capacity,
+                ..self.policy
+            },
+            charged_provider_bytes: u64::from(capacity)
+                * crate::experts::K3_EXPERT_SOURCE_BYTES as u64,
+        }
+    }
+}
+
 /// Split discrete VRAM between the CUDA expert cache and every other
 /// provider consumer before residency selection runs.
 ///
@@ -8366,6 +8524,48 @@ mod tests {
         .unwrap();
         assert!(squeezed.policy.capacity_experts > 0);
         assert!(squeezed.policy.capacity_experts < budget.policy.capacity_experts);
+
+        // A ceiling lowers capacity and the charge with it; it never raises
+        // capacity above the envelope.
+        let span = crate::experts::K3_EXPERT_SOURCE_BYTES as u64;
+        let capped = budget.with_ceiling(Some(10));
+        assert_eq!(capped.policy.capacity_experts, 10);
+        assert_eq!(capped.charged_provider_bytes, 10 * span);
+        assert_eq!(capped.policy.reserve_bytes, budget.policy.reserve_bytes);
+        let off = budget.with_ceiling(Some(0));
+        assert_eq!((off.policy.capacity_experts, off.charged_provider_bytes), (0, 0));
+        let above = squeezed.with_ceiling(Some(CUDA_EXPERT_CACHE_MAX_EXPERTS));
+        assert_eq!(above.policy.capacity_experts, squeezed.policy.capacity_experts);
+        assert_eq!(budget.with_ceiling(None).policy, budget.policy);
+    }
+
+    #[test]
+    fn cuda_tier_pin_budget_defaults_and_bounds() {
+        assert_eq!(resolve_cuda_tier_pin_bytes(None).unwrap(), DEFAULT_CUDA_TIER_PIN_BYTES);
+        assert_eq!(resolve_cuda_tier_pin_bytes(Some("0")).unwrap(), 0);
+        assert_eq!(resolve_cuda_tier_pin_bytes(Some("1.5")).unwrap(), 1_500_000_000);
+        assert!(resolve_cuda_tier_pin_bytes(Some("-1")).is_err());
+        assert!(resolve_cuda_tier_pin_bytes(Some("nan")).is_err());
+        assert!(resolve_cuda_tier_pin_bytes(Some("lots")).is_err());
+    }
+
+    #[test]
+    fn cuda_expert_tier_is_opt_in() {
+        assert!(!resolve_cuda_expert_tier(None).unwrap());
+        assert!(!resolve_cuda_expert_tier(Some("off")).unwrap());
+        assert!(resolve_cuda_expert_tier(Some(" on")).unwrap());
+        assert!(resolve_cuda_expert_tier(Some("1")).is_err());
+    }
+
+    #[test]
+    fn cuda_expert_cache_ceiling_accepts_auto_or_a_bounded_count() {
+        assert_eq!(resolve_cuda_expert_cache_ceiling(None).unwrap(), None);
+        assert_eq!(resolve_cuda_expert_cache_ceiling(Some("auto")).unwrap(), None);
+        assert_eq!(resolve_cuda_expert_cache_ceiling(Some(" 0 ")).unwrap(), Some(0));
+        assert_eq!(resolve_cuda_expert_cache_ceiling(Some("1472")).unwrap(), Some(1472));
+        assert!(resolve_cuda_expert_cache_ceiling(Some("1473")).is_err());
+        assert!(resolve_cuda_expert_cache_ceiling(Some("-1")).is_err());
+        assert!(resolve_cuda_expert_cache_ceiling(Some("off")).is_err());
     }
 
     #[test]

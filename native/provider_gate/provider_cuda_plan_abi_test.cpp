@@ -159,6 +159,29 @@ void portable_session_gate_test() {
         },
         "invalid bounds/pointer");
 
+    // The scattered form obeys the same rule: no storage without misses, and
+    // never both forms at once.
+    finish.expert_major_bytes = nullptr;
+    const std::uint8_t* const scattered[] = {&noncanonical};
+    finish.expert_span_pointers = scattered;
+    finish.expert_span_pointer_count = 1;
+    require_failure(
+        [&](char* error, const std::size_t capacity) {
+          return deltafin_provider_target_sequence_finish_planned_experts_v1(
+              &finish, &finish_report, error, capacity);
+        },
+        "invalid bounds/pointer");
+    finish.expert_major_bytes = &noncanonical;
+    require_failure(
+        [&](char* error, const std::size_t capacity) {
+          return deltafin_provider_target_sequence_finish_planned_experts_v1(
+              &finish, &finish_report, error, capacity);
+        },
+        "invalid bounds/pointer");
+    finish.expert_major_bytes = nullptr;
+    finish.expert_span_pointers = nullptr;
+    finish.expert_span_pointer_count = 0;
+
     // Releasing a plan never asks for a live target sequence. The unknown
     // handle is diagnosed directly, proving that teardown has no sequence
     // precondition on this portable path.

@@ -1608,9 +1608,14 @@ typedef struct DeltafinProviderTargetSequenceFinishPlannedExpertsRequestV1 {
   uint32_t missing_count;
   uint32_t flags;
   uint16_t missing_experts[DELTAFIN_PROVIDER_TARGET_SEQUENCE_MAX_EXPERTS_V1];
+  /* Exactly one form carries the misses' bytes, or neither when every
+   * planned expert is device-resident: one canonical expert-major slab, or
+   * one borrowed pointer per miss (host-tier spans upload in place). */
   const uint8_t* expert_major_bytes;
   uint64_t expert_major_length;
-  uint64_t reserved[4];
+  const uint8_t* const* expert_span_pointers;
+  uint64_t expert_span_pointer_count;
+  uint64_t reserved[2];
 } DeltafinProviderTargetSequenceFinishPlannedExpertsRequestV1;
 
 typedef struct DeltafinProviderTargetSequenceTailReportV1 {

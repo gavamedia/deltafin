@@ -1593,7 +1593,9 @@ struct TargetSequenceFinishPlannedExpertsRequestV1 {
     missing_experts: [u16; TARGET_SEQUENCE_MAX_EXPERTS],
     expert_major_bytes: *const u8,
     expert_major_length: u64,
-    reserved: [u64; 4],
+    expert_span_pointers: *const *const u8,
+    expert_span_pointer_count: u64,
+    reserved: [u64; 2],
 }
 
 #[repr(C)]
@@ -5956,6 +5958,12 @@ fn validate_target_sequence_expert_plan_report(
     })
 }
 
+/// Where a planned tile's miss bytes live for the finish call.
+enum PlannedMissStorage<'a> {
+    Contiguous(&'a [u8]),
+    Spans(&'a [&'a [u8]]),
+}
+
 fn borrowed_bytes_pointer(bytes: &[u8]) -> *const u8 {
     if bytes.is_empty() {
         ptr::null()
@@ -6423,6 +6431,34 @@ impl TargetSequence {
         plan: TargetSequenceExpertPlan,
         missing_expert_major_bytes: &[u8],
     ) -> Result<()> {
+        self.finish_planned_expert_storage(
+            mailbox,
+            plan,
+            PlannedMissStorage::Contiguous(missing_expert_major_bytes),
+        )
+    }
+
+    /// The same transaction with one borrowed span per miss, in the plan's
+    /// canonical miss order, so host-tier spans upload without a gather copy.
+    pub fn finish_planned_expert_tile_spans(
+        &mut self,
+        mailbox: &TargetSequenceMailbox,
+        plan: TargetSequenceExpertPlan,
+        missing_expert_spans: &[&[u8]],
+    ) -> Result<()> {
+        self.finish_planned_expert_storage(
+            mailbox,
+            plan,
+            PlannedMissStorage::Spans(missing_expert_spans),
+        )
+    }
+
+    fn finish_planned_expert_storage(
+        &mut self,
+        mailbox: &TargetSequenceMailbox,
+        plan: TargetSequenceExpertPlan,
+        storage: PlannedMissStorage<'_>,
+    ) -> Result<()> {
         let Some(waiting) = self.waiting else {
             return Err(DeltafinError::new(
                 "target sequence is not waiting for planned expert bytes",
@@ -6462,15 +6498,33 @@ impl TargetSequence {
                 "target expert plan is stale or belongs to another sequence/row union",
             ));
         }
-        let expected_bytes = K3_EXPERT_SOURCE_BYTES
-            .checked_mul(plan.missing_experts.len())
-            .ok_or_else(|| DeltafinError::new("planned expert miss bytes overflowed usize"))?;
-        if missing_expert_major_bytes.len() != expected_bytes {
-            return Err(DeltafinError::new(format!(
-                "planned expert miss slab has {} bytes, expected {expected_bytes}",
-                missing_expert_major_bytes.len()
-            )));
-        }
+        let (missing_expert_major_bytes, span_pointers): (&[u8], Vec<*const u8>) = match storage {
+            PlannedMissStorage::Contiguous(bytes) => {
+                let expected_bytes = K3_EXPERT_SOURCE_BYTES
+                    .checked_mul(plan.missing_experts.len())
+                    .ok_or_else(|| {
+                        DeltafinError::new("planned expert miss bytes overflowed usize")
+                    })?;
+                if bytes.len() != expected_bytes {
+                    return Err(DeltafinError::new(format!(
+                        "planned expert miss slab has {} bytes, expected {expected_bytes}",
+                        bytes.len()
+                    )));
+                }
+                (bytes, Vec::new())
+            }
+            PlannedMissStorage::Spans(spans) => {
+                if spans.len() != plan.missing_experts.len()
+                    || spans.iter().any(|span| span.len() != K3_EXPERT_SOURCE_BYTES)
+                {
+                    return Err(DeltafinError::new(format!(
+                        "planned expert misses need {} spans of {K3_EXPERT_SOURCE_BYTES} bytes",
+                        plan.missing_experts.len()
+                    )));
+                }
+                (&[], spans.iter().map(|span| span.as_ptr()).collect())
+            }
+        };
         let mut missing_experts = [0_u16; TARGET_SEQUENCE_MAX_EXPERTS];
         missing_experts[..plan.missing_experts.len()].copy_from_slice(&plan.missing_experts);
         let request = TargetSequenceFinishPlannedExpertsRequestV1 {
@@ -6488,12 +6542,19 @@ impl TargetSequence {
             missing_experts,
             expert_major_bytes: borrowed_bytes_pointer(missing_expert_major_bytes),
             expert_major_length: missing_expert_major_bytes.len() as u64,
-            reserved: [0; 4],
+            expert_span_pointers: if span_pointers.is_empty() {
+                ptr::null()
+            } else {
+                span_pointers.as_ptr()
+            },
+            expert_span_pointer_count: span_pointers.len() as u64,
+            reserved: [0; 2],
         };
         let mut report = TargetSequenceFinishExpertsReportV1::request();
         let mut error = [0 as c_char; ERROR_CAPACITY];
-        // SAFETY: the exact miss slab is borrowed only for this synchronous
-        // call. An empty all-hit slab is represented by canonical null/zero.
+        // SAFETY: the exact miss slab, or every span and the pointer array,
+        // is borrowed only for this synchronous call. An empty all-hit set is
+        // represented by canonical null/zero in both forms.
         let status = unsafe {
             deltafin_provider_target_sequence_finish_planned_experts_v1(
                 &request,

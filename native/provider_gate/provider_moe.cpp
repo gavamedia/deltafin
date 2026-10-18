@@ -809,6 +809,12 @@ void validate_planned_cuda_misses(
           "planned CUDA miss IDs must be unique canonical ascending IDs");
     }
   }
+  if (!experts.expert_span_pointers.empty()) {
+    validate_expert_span_pointers(
+        experts.expert_ids, experts.expert_span_pointers, experts.layout,
+        experts.expert_span_bytes, geometry, kMoePositionTileMaxExperts);
+    return;
+  }
   const std::uint64_t expected = checked_mul(
       experts.expert_span_bytes, experts.expert_ids.size(),
       "planned CUDA miss byte length");
@@ -1221,9 +1227,12 @@ at::Tensor execute_cuda_plan_cpu_fallback(
     const std::uint64_t expected_missing = checked_mul(
         span, missing_experts.expert_ids.size(),
         "CUDA fallback missing-expert bytes");
+    const bool scattered = !missing_experts.expert_span_pointers.empty();
     if (expected_missing > std::numeric_limits<std::size_t>::max() ||
-        missing_experts.expert_major_bytes.size() !=
-            static_cast<std::size_t>(expected_missing)) {
+        (scattered ? missing_experts.expert_span_pointers.size() !=
+                         missing_experts.expert_ids.size()
+                   : missing_experts.expert_major_bytes.size() !=
+                         static_cast<std::size_t>(expected_missing))) {
       throw std::invalid_argument(
           "CUDA fallback missing bytes do not match their canonical IDs");
     }
@@ -1270,8 +1279,7 @@ at::Tensor execute_cuda_plan_cpu_fallback(
       } else {
         const std::size_t missing_index = static_cast<std::size_t>(
             missing - missing_experts.expert_ids.begin());
-        source = missing_experts.expert_major_bytes.data() +
-            missing_index * span;
+        source = canonical_tile_expert_source(missing_experts, missing_index);
       }
       std::memcpy(full.data() + canonical * span, source, span);
     }
@@ -2111,11 +2119,11 @@ at::Tensor execute_routed_moe_positions_t1(
   const bool scattered = !experts.expert_span_pointers.empty();
   const bool contiguous = !experts.expert_major_bytes.empty();
   if (planned_cuda) {
-    if (scattered) {
+    if (scattered && contiguous) {
       throw std::invalid_argument(
-          "planned CUDA experts require the contiguous residency-plan storage form");
+          "planned CUDA misses must use exactly one storage form");
     }
-    if (contiguous != !experts.expert_ids.empty()) {
+    if ((contiguous || scattered) != !experts.expert_ids.empty()) {
       throw std::invalid_argument(
           "planned CUDA miss storage must be empty exactly when every expert is resident");
     }

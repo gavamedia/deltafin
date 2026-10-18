@@ -90,6 +90,47 @@ nothing, its 6.42 GiB could go to resident spine layers instead (resident prefix
 
 Residency never changes which kernel computes an expert, so every step is bit-exact.
 
+### Implemented and measured (2026-10-18)
+
+Same host and settings as above (T=1, no drafters, int8 spine), HEAD binary. Every arm produced byte-identical text.
+
+**`K3_CUDA_EXPERT_CACHE=0`** (new ceiling on the VRAM cache; the freed VRAM goes to 11 resident spine layers,
+6.61 GiB). ABBA, 24 tokens, decode over tokens 2→24:
+
+| Arm | s/token |
+|---|---|
+| `auto` (393-expert LRU) | 11.81, 12.60 (mean 12.21) |
+| `0` | 10.69, 10.97 (mean **10.83, −11.3%**) |
+
+Cost: the prompt chunk loses its 1,032 intra-prefill hits, so the first token takes ~53 s instead of 41–50 s.
+
+**`K3_CUDA_EXPERT_TIER=on`** (the host-RAM pin tier on the CUDA path; tier misses upload from RAM through a new
+scattered-span form of the planned-finish ABI). 96 tokens, all arms on top of `K3_CUDA_EXPERT_CACHE=0`, s/token per
+window:
+
+| Tokens | no tier | 30 GiB tier, fully page-locked | 180 GiB tier, 32 GB page-locked |
+|---|---|---|---|
+| 2→24 | 10.02 | **9.55** | 12.00 (filling) |
+| 24→48 | 10.03 | **9.67** | 9.97 |
+| 48→72 | 11.36 | **10.87** | 11.88 |
+| 72→96 | 11.48 | **11.04** | 11.99 |
+
+- The small locked tier wins **~4%** in every window; expert disk reads fall by ~7 GB/token and the kernel time is
+  unchanged (direct DMA).
+- The large tier loses at steady state. Its pageable spans upload synchronously (+1.4–1.8 s/token of kernel time)
+  and it displaces the Windows file cache, which was already acting as a RAM tier for the spine and the other
+  experts: effective expert-read throughput fell from 4.7 to 3.5 GB/s.
+- Page-locking 86 GiB of tier failed: a later device allocation returned CUDA out-of-memory. The commit limit (RAM +
+  page file, 291 GB here) is the likely bound, not the 204 GB "shared GPU memory" figure, but this is unproven.
+  `K3_CUDA_EXPERT_TIER_PIN_GB` (default 32) caps the locked share, and with `K3_EXPERT_PIN_GB=auto` the CUDA tier is
+  capped at it, since only the locked part pays. Locked spans go to the hottest heat ranks first.
+
+Combined, against the original default: ~12.2 → ~10.4 s/token over the first 48 tokens (**~−15%**).
+
+Open: whether a larger locked share (48–64 GB, with a larger page file) keeps paying; the tier admission still sizes
+from free RAM rather than free commit; expert demand rises from 25.8 to 30.7 GB/token after token 48 in every arm,
+which exceeds 92 × 16 spans and is unexplained.
+
 ---
 
 ## 2. Copy/compute overlap on the CUDA path — bit-exact, opt-in

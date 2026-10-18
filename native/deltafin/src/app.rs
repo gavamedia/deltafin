@@ -313,10 +313,11 @@ fn run() -> Result<()> {
             let pin_status = engine.status();
             if pin_status.expert_pin_candidates != 0 {
                 eprintln!(
-                    "[expert-pin] candidates={} resident={} ({:.2} GiB) hits={} served-from-ram={:.2} GiB",
+                    "[expert-pin] candidates={} resident={} ({:.2} GiB, {} page-locked) hits={} served-from-ram={:.2} GiB",
                     pin_status.expert_pin_candidates,
                     pin_status.expert_pin_resident_experts,
                     pin_status.expert_pin_resident_bytes as f64 / (1_u64 << 30) as f64,
+                    pin_status.expert_pin_hooked_experts,
                     pin_status.expert_pin_hits,
                     pin_status.expert_pin_served_bytes as f64 / (1_u64 << 30) as f64,
                 );

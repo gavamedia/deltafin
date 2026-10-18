@@ -298,6 +298,12 @@ static_assert(
              missing_experts) == 60,
     "target-sequence CUDA planned-finish miss offset changed");
 static_assert(
+    offsetof(DeltafinProviderTargetSequenceFinishPlannedExpertsRequestV1,
+             expert_span_pointers) ==
+        offsetof(DeltafinProviderTargetSequenceFinishPlannedExpertsRequestV1,
+                 expert_major_bytes) + 16,
+    "target-sequence CUDA planned-finish scattered pointer offset changed");
+static_assert(
     offsetof(DeltafinProviderTargetSequenceFinishExpertsReportV1,
              layer_index) == 24,
     "target-sequence expert report layer offset changed");
@@ -7845,11 +7851,32 @@ deltafin_provider_target_sequence_finish_planned_experts_v1(
         request->row_count >
             DELTAFIN_PROVIDER_TARGET_SEQUENCE_MAX_TILE_ROWS_V1 ||
         request->missing_count >
-            DELTAFIN_PROVIDER_TARGET_SEQUENCE_MAX_EXPERTS_V1 ||
-        (request->missing_count == 0) !=
-            (request->expert_major_bytes == nullptr)) {
+            DELTAFIN_PROVIDER_TARGET_SEQUENCE_MAX_EXPERTS_V1) {
       throw std::invalid_argument(
           "provider target-sequence planned finish has invalid bounds/pointer/flags/reserved fields");
+    }
+    const bool contiguous = request->expert_major_bytes != nullptr;
+    const bool scattered = request->expert_span_pointers != nullptr;
+    if ((contiguous && scattered) ||
+        (request->missing_count == 0) != (!contiguous && !scattered) ||
+        (scattered && (request->expert_major_length != 0 ||
+                       request->expert_span_pointer_count !=
+                           request->missing_count)) ||
+        (!scattered && request->expert_span_pointer_count != 0)) {
+      throw std::invalid_argument(
+          "provider target-sequence planned finish has invalid bounds/pointer storage: misses need exactly one canonical contiguous or scattered form");
+    }
+    if (scattered) {
+      for (std::size_t index = 0; index < request->missing_count; ++index) {
+        if (request->expert_span_pointers[index] == nullptr ||
+            std::find(request->expert_span_pointers,
+                      request->expert_span_pointers + index,
+                      request->expert_span_pointers[index]) !=
+                request->expert_span_pointers + index) {
+          throw std::invalid_argument(
+              "provider target-sequence planned scattered pointers must be non-null and distinct");
+        }
+      }
     }
     for (std::size_t index = 0; index < request->missing_count; ++index) {
       if (request->missing_experts[index] >= kK3Experts ||
@@ -7866,9 +7893,10 @@ deltafin_provider_target_sequence_finish_planned_experts_v1(
       throw std::invalid_argument(
           "provider target-sequence unused planned-miss slots must be zero");
     }
-    const std::uint64_t expected_bytes =
-        K3_RAW_V1_EXPERT_SPAN *
-        static_cast<std::uint64_t>(request->missing_count);
+    const std::uint64_t expected_bytes = scattered
+        ? 0
+        : K3_RAW_V1_EXPERT_SPAN *
+            static_cast<std::uint64_t>(request->missing_count);
     if (request->expert_major_length != expected_bytes ||
         request->expert_major_length > SIZE_MAX) {
       throw std::invalid_argument(
@@ -7937,7 +7965,12 @@ deltafin_provider_target_sequence_finish_planned_experts_v1(
                   static_cast<std::size_t>(request->expert_major_length)),
               .layout =
                   deltafin::provider_internal::MoeExpertLayout::RawV1,
-              .expert_span_bytes = K3_RAW_V1_EXPERT_SPAN};
+              .expert_span_bytes = K3_RAW_V1_EXPERT_SPAN,
+              .expert_span_pointers = scattered
+                  ? std::span<const std::uint8_t* const>(
+                        request->expert_span_pointers,
+                        static_cast<std::size_t>(request->missing_count))
+                  : std::span<const std::uint8_t* const>{}};
       session->target_sequence->finish_expert_tile(
           static_cast<std::uint16_t>(request->first_row),
           static_cast<std::uint16_t>(request->row_count),

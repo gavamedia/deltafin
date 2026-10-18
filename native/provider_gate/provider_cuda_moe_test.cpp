@@ -241,6 +241,69 @@ void physical_cuda_test() {
         "one-expert CUDA residency canary failed its exact D2H comparison");
   }
   resident_cache.cancel_plan(102);
+
+  // A planned miss borrowed as one scattered span (the host-tier form) must
+  // upload the same bytes and reduce to the same bits as the contiguous slab.
+  // Both arms stream through capacity-zero caches from a nonzero input, and
+  // the outputs are compared byte for byte so non-finite values still count.
+  deltafin::provider_internal::PreparedMoeT1 varied = prepared;
+  varied.routed_input =
+      at::linspace(-0.5, 0.5, hidden,
+                   at::TensorOptions().dtype(at::kFloat).device(at::kCUDA, 0))
+          .reshape({1, hidden});
+  const std::array<const deltafin::provider_internal::PreparedMoeT1*, 1>
+      varied_rows{&varied};
+  const auto streamed_output =
+      [&](const std::uint64_t plan_id,
+          const deltafin::provider_internal::CanonicalExpertPositionTileT1&
+              misses) {
+        CudaMoeExpertCache streaming{at::Device(at::kCUDA, 0)};
+        streaming.configure(CudaMoeCachePolicy{
+            .automatic_capacity = false,
+            .capacity_experts = 0,
+            .reserve_kind = CudaMoeCacheReserveKind::Bytes,
+            .reserve_value = 0});
+        const auto planned = streaming.plan(plan_id, layer, one_expert);
+        if (planned.missing_experts !=
+            std::vector<std::uint16_t>(one_expert.begin(), one_expert.end())) {
+          throw std::runtime_error(
+              "streaming CUDA residency canary did not begin with one miss");
+        }
+        at::Tensor result =
+            streaming
+                .execute_positions_plan_t1(
+                    plan_id,
+                    std::span<const deltafin::provider_internal::PreparedMoeT1* const>(
+                        varied_rows),
+                    misses)
+                .cpu()
+                .contiguous();
+        streaming.cancel_plan(plan_id);
+        return result;
+      };
+  const std::array<const std::uint8_t*, 1> span_pointers{exact_bytes.data()};
+  const deltafin::provider_internal::CanonicalExpertPositionTileT1
+      scattered_tile{
+          .expert_ids = std::span<const std::uint16_t>(one_expert),
+          .expert_major_bytes = {},
+          .layout = deltafin::provider_internal::MoeExpertLayout::RawV1,
+          .expert_span_bytes = expert_span,
+          .expert_span_pointers =
+              std::span<const std::uint8_t* const>(span_pointers)};
+  const at::Tensor contiguous_bits = streamed_output(201, tile);
+  const at::Tensor scattered_bits = streamed_output(202, scattered_tile);
+  if (contiguous_bits.sizes() != scattered_bits.sizes() ||
+      std::memcmp(contiguous_bits.const_data_ptr<float>(),
+                  scattered_bits.const_data_ptr<float>(),
+                  static_cast<std::size_t>(contiguous_bits.numel()) *
+                      sizeof(float)) != 0) {
+    throw std::runtime_error(
+        "scattered CUDA planned miss differs from the contiguous slab");
+  }
+  if (at::count_nonzero(contiguous_bits).item<std::int64_t>() == 0) {
+    throw std::runtime_error(
+        "scattered CUDA parity canary produced an all-zero output");
+  }
   std::cout << "provider_cuda_moe.residency=ok\n";
 #endif
 }

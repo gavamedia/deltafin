@@ -934,8 +934,7 @@ struct CudaMoeExpertCache::Impl {
 
   Resident planned_resident(
       Plan& plan, const std::uint16_t expert,
-      const std::span<const std::uint16_t> missing_ids,
-      const std::span<const std::uint8_t> missing_bytes) {
+      const CanonicalExpertPositionTileT1& missing) {
     const auto hit_found = std::find_if(
         plan.hits.begin(), plan.hits.end(), [expert](const Entry& entry) {
           return entry.expert == expert;
@@ -948,7 +947,14 @@ struct CudaMoeExpertCache::Impl {
       throw std::invalid_argument(
           "CUDA execution requested an expert outside its residency plan");
     }
-    const std::uint8_t* source = source_for(expert, missing_ids, missing_bytes);
+    const auto found = std::lower_bound(
+        missing.expert_ids.begin(), missing.expert_ids.end(), expert);
+    if (found == missing.expert_ids.end() || *found != expert) {
+      throw std::invalid_argument(
+          "CUDA expert tile is missing a routed expert");
+    }
+    const std::uint8_t* source = canonical_tile_expert_source(
+        missing, static_cast<std::size_t>(found - missing.expert_ids.begin()));
     return resident(plan.layer_index, expert, source,
                     static_cast<std::size_t>(kCudaExpertSpan));
   }
@@ -1157,8 +1163,12 @@ at::Tensor CudaMoeExpertCache::execute_positions_plan_t1(
                   missing_experts.expert_ids.end()) ||
       missing_experts.expert_ids.size() != expected_missing.size() ||
       expected_bytes > std::numeric_limits<std::size_t>::max() ||
-      missing_experts.expert_major_bytes.size() !=
-          static_cast<std::size_t>(expected_bytes)) {
+      (missing_experts.expert_span_pointers.empty()
+           ? missing_experts.expert_major_bytes.size() !=
+                 static_cast<std::size_t>(expected_bytes)
+           : !missing_experts.expert_major_bytes.empty() ||
+                 missing_experts.expert_span_pointers.size() !=
+                     expected_missing.size())) {
     throw std::invalid_argument(
         "CUDA planned execution misses do not match its pinned residency snapshot");
   }
@@ -1226,9 +1236,8 @@ at::Tensor CudaMoeExpertCache::execute_positions_plan_t1(
         throw std::logic_error(
             "validated CUDA residency plan lost a routed expert");
       }
-      const Impl::Resident resident = impl_->planned_resident(
-          plan, expert, missing_experts.expert_ids,
-          missing_experts.expert_major_bytes);
+      const Impl::Resident resident =
+          impl_->planned_resident(plan, expert, missing_experts);
       resident.ready->wait(stream);
       const at::Tensor tokens = owned_cpu_tensor(
           token_indices,

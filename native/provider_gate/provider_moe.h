@@ -158,11 +158,22 @@ struct CanonicalExpertPositionTileT1 {
    * Optional scattered storage for partial speculative-I/O reuse. Exactly
    * one of `expert_major_bytes` and `expert_span_pointers` may be non-empty.
    * Pointer slot i names one complete authenticated span for expert_ids[i]
-   * and is borrowed only through the synchronous provider call. CUDA keeps
-   * its existing contiguous residency-plan contract and rejects this form.
+   * and is borrowed only through the synchronous provider call. Planned CUDA
+   * misses accept it too, so host-tier spans upload without being gathered;
+   * unplanned CUDA execution rejects it.
    */
   std::span<const std::uint8_t* const> expert_span_pointers = {};
 };
+
+/* Borrowed bytes of expert_ids[index] in whichever storage form the tile
+ * carries. Callers validate the form and its bounds first. */
+inline const std::uint8_t* canonical_tile_expert_source(
+    const CanonicalExpertPositionTileT1& tile, const std::size_t index) {
+  return tile.expert_span_pointers.empty()
+      ? tile.expert_major_bytes.data() +
+            index * static_cast<std::size_t>(tile.expert_span_bytes)
+      : tile.expert_span_pointers[index];
+}
 
 struct MetalExpertLayoutCapabilities {
   std::uint32_t descriptor_abi = 0;
