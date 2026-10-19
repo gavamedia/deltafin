@@ -226,7 +226,12 @@ fn knobs() -> Vec<Knob> {
         Knob {
             name: knob,
             description,
-            candidates: vec![candidate("auto", "auto"), candidate("2", "2"), candidate("8", "8")],
+            candidates: vec![
+                candidate("auto", "auto"),
+                candidate("2", "2"),
+                candidate("8", "8"),
+                candidate("16", "16"),
+            ],
         }
     };
     knobs.push(threads(

@@ -199,7 +199,7 @@ the CUDA MoE kernel is on the critical path.
 2. §1 steps 2–3.
 3. §4.
 4. §2, §5, §6 as measurements justify.
-5. §9: startup probes and `deltafin calibrate` (tier, spine and expert readers) done; wider reader counts next.
+5. §9: startup probes and `deltafin calibrate` (tier, spine and expert readers) done; a spine reader limit above 16 next.
 
 ---
 
@@ -293,8 +293,16 @@ and every run reproduced the reference completion:
 | `K3_SPINE_READ_THREADS` | 10.162 | 13.331 | **8.709** (−14.3 %) |
 | `K3_EXPERT_READ_THREADS` (spine at 8) | 8.666 | 9.367 | **8.341** (−3.8 %) |
 
-Both orders held in every round. Together with the tier the reference host went from 11.33 to 8.34 s/token
-(−26 %) with no code change in the decode path, only settings. 8 is the largest count offered and the spine trend
-had not flattened, so 12 and 16 are the next values to try. `K3_GEMV_THREADS` was skipped: on CUDA the experts run on
+Both orders held in every round. A second pass offered 16 as well (3 rounds each, ~3.3 h):
+
+| Knob | auto (here 4) | 2 | 8 | 16 |
+|---|---|---|---|---|
+| `K3_SPINE_READ_THREADS` | 9.698 | 12.370 | 8.029 | **7.719** (−20.4 %) |
+| `K3_EXPERT_READ_THREADS` (spine at 16) | 8.041 | 8.846 | **7.770** (−3.4 %) | 7.845 |
+
+The saved set is now tier on, 64 GB locked, 16 spine and 8 expert readers: 7.77 s/token against the 11.33 of the
+first default arm (−31 %; the default itself drifted ~0.5 s/token between sessions, so the in-session gains are the
+reliable numbers). Output never changed. 16 is the spine readers' hard limit (`MAX_SPINE_READ_THREADS`) and the gain
+from 8 to 16 was still 3.9 %, so raising the limit is the next measurement. `K3_GEMV_THREADS` was skipped: on CUDA the experts run on
 the device, so the CPU expert threads sit idle. Switching knobs inside a running engine, as Strata's `strata_tune`
 does, would save the ~2 min of load and first token per run.
