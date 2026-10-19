@@ -37,7 +37,7 @@ Run options:\n\
   --model-root PATH      Deltafin install/model root (default: current directory)\n\
   --device DEVICE        auto, cpu, mps, cuda, or cuda:N (K3_DEV fallback)\n\
   --spine FORMAT         auto/int8 = quantized row-int8 default; bf16 = original weights, explicit\n\
-  --spine-read-threads N Override bounded spine readers (1..=16; K3_SPINE_READ_THREADS fallback)\n\
+  --spine-read-threads N Override bounded spine readers (1..=32; K3_SPINE_READ_THREADS fallback)\n\
   --expert-backend NAME  auto, cpu, metal, or cuda (K3_MOE fallback)\n\
   -h, --help             Show this help\n\
   -V, --version          Show the binary version\n\
@@ -56,7 +56,7 @@ Serve options:\n\
   --model-root PATH      Deltafin install/model root (default: current directory)\n\
   --device DEVICE        auto, cpu, mps, cuda, or cuda:N (K3_DEV fallback)\n\
   --spine FORMAT         auto/int8 = quantized row-int8 default; bf16 = original weights, explicit\n\
-  --spine-read-threads N Override bounded spine readers (1..=16; K3_SPINE_READ_THREADS fallback)\n\
+  --spine-read-threads N Override bounded spine readers (1..=32; K3_SPINE_READ_THREADS fallback)\n\
   --expert-backend NAME  auto, cpu, metal, or cuda (K3_MOE fallback)\n\
 \n\
 Benchmark options:\n\
@@ -1689,7 +1689,7 @@ mod tests {
         };
         assert_eq!(serve.spine_read_threads, Some(3));
 
-        for invalid in ["0", "17", "many"] {
+        for invalid in ["0", "33", "many"] {
             assert!(parse(["deltafin", "run", "--spine-read-threads", invalid]).is_err());
             assert!(parse(["deltafin", "serve", "--spine-read-threads", invalid]).is_err());
         }

@@ -10773,8 +10773,8 @@ mod tests {
     #[test]
     fn spine_reader_override_is_explicit_and_hard_bounded() {
         assert_eq!(crate::config::parse_spine_read_threads("1").unwrap(), 1);
-        assert_eq!(crate::config::parse_spine_read_threads("16").unwrap(), 16);
-        for rejected in ["", "0", "17", "-1", "six"] {
+        assert_eq!(crate::config::parse_spine_read_threads("32").unwrap(), 32);
+        for rejected in ["", "0", "33", "-1", "six"] {
             assert!(crate::config::parse_spine_read_threads(rejected).is_err());
         }
         assert_eq!(

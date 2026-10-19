@@ -8,16 +8,18 @@ use crate::program::K3_LAYER_COUNT;
 use crate::quality::{QualityPolicy, ResidentWeightAuthority};
 use crate::router_trace::RouterTraceMode;
 
-pub const MAX_SPINE_READ_THREADS: usize = 16;
+/// Readers share the spine queues and the fixed arena slots, so more of
+/// them cost threads, not memory.
+pub const MAX_SPINE_READ_THREADS: usize = 32;
 pub const MAX_EXPERT_READ_THREADS: usize = 16;
 
 pub fn parse_spine_read_threads(raw: &str) -> Result<usize> {
     let workers = raw
         .parse::<usize>()
-        .map_err(|_| DeltafinError::new("spine read threads must be an integer in 1..=16"))?;
+        .map_err(|_| DeltafinError::new("spine read threads must be an integer in 1..=32"))?;
     if !(1..=MAX_SPINE_READ_THREADS).contains(&workers) {
         return Err(DeltafinError::new(
-            "spine read threads must be an integer in 1..=16",
+            "spine read threads must be an integer in 1..=32",
         ));
     }
     Ok(workers)
@@ -950,7 +952,7 @@ mod tests {
         .unwrap();
         assert_eq!(from_cli.spine_read_threads, Some(3));
 
-        for invalid in ["0", "17", "many"] {
+        for invalid in ["0", "33", "many"] {
             assert!(
                 RuntimeConfig::resolve(arguments(), |name| {
                     (name == "K3_SPINE_READ_THREADS").then(|| invalid.into())

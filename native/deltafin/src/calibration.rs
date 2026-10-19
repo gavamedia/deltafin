@@ -221,28 +221,30 @@ fn knobs() -> Vec<Knob> {
     }];
     // Reads move bytes only, so the thread count cannot change output; the
     // automatic count depends on the host and the drives, hence `auto`.
-    let threads = |knob: &'static str, setting: &'static str, description: &'static str| {
-        let candidate = |label, value| Candidate { label, environment: vec![(setting, value)] };
-        Knob {
-            name: knob,
-            description,
-            candidates: vec![
-                candidate("auto", "auto"),
-                candidate("2", "2"),
-                candidate("8", "8"),
-                candidate("16", "16"),
-            ],
-        }
+    let threads = |knob: &'static str,
+                   setting: &'static str,
+                   description: &'static str,
+                   values: &[&'static str]| Knob {
+        name: knob,
+        description,
+        candidates: values
+            .iter()
+            .map(|&value| Candidate { label: value, environment: vec![(setting, value)] })
+            .collect(),
     };
+    // On the reference host spine readers plateau from 8 to 32 and 2 lost by
+    // 25 %; 32 stays offered for hosts with more drive parallelism.
     knobs.push(threads(
         "spine-read-threads",
         "K3_SPINE_READ_THREADS",
         "readers streaming the non-resident spine layers",
+        &["auto", "8", "16", "32"],
     ));
     knobs.push(threads(
         "expert-read-threads",
         "K3_EXPERT_READ_THREADS",
         "readers loading expert spans from disk",
+        &["auto", "2", "8", "16"],
     ));
     knobs
 }

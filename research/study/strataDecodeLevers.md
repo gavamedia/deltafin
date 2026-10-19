@@ -199,7 +199,7 @@ the CUDA MoE kernel is on the critical path.
 2. §1 steps 2–3.
 3. §4.
 4. §2, §5, §6 as measurements justify.
-5. §9: startup probes and `deltafin calibrate` (tier, spine and expert readers) done; a spine reader limit above 16 next.
+5. §9: startup probes and `deltafin calibrate` (tier, spine and expert readers) done; spine readers plateau from 8 to 32.
 
 ---
 
@@ -302,7 +302,18 @@ Both orders held in every round. A second pass offered 16 as well (3 rounds each
 
 The saved set is now tier on, 64 GB locked, 16 spine and 8 expert readers: 7.77 s/token against the 11.33 of the
 first default arm (−31 %; the default itself drifted ~0.5 s/token between sessions, so the in-session gains are the
-reliable numbers). Output never changed. 16 is the spine readers' hard limit (`MAX_SPINE_READ_THREADS`) and the gain
-from 8 to 16 was still 3.9 %, so raising the limit is the next measurement. `K3_GEMV_THREADS` was skipped: on CUDA the experts run on
+reliable numbers). Output never changed.
+
+The spine reader limit was then raised from 16 to 32 (readers share the queues and the two arena slots, so a reader
+costs a thread, not memory) and the spine knob rerun with auto / 8 / 16 / 24 / 32:
+
+| auto | 8 | 16 | 24 | 32 |
+|---|---|---|---|---|
+| 10.399 | 9.011 | **8.771** | 9.080 | 8.893 |
+
+From 8 up the values lie within 3.5 % of each other and swap places between rounds: a plateau, not a trend. 16
+stays the saved value, and the earlier 3.9 % gain of 16 over 8 was at the edge of the noise. Every arm of this session
+was ~1 s/token slower than the same setting in the previous one (8.77 vs 7.72 for 16), which is why each knob compares
+within one session only. The limit stays at 32; the calibration offers auto / 8 / 16 / 32. `K3_GEMV_THREADS` was skipped: on CUDA the experts run on
 the device, so the CPU expert threads sit idle. Switching knobs inside a running engine, as Strata's `strata_tune`
 does, would save the ~2 min of load and first token per run.

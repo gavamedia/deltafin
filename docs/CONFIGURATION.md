@@ -46,7 +46,7 @@ ordinary `deltafin run` children with the drafters off, so the time goes to whol
 | Knob | Settings | Values |
 |---|---|---|
 | `cuda-tier` | `K3_CUDA_EXPERT_TIER`, `K3_CUDA_EXPERT_TIER_PIN_GB` | off (default); on with 32, 48 or 64 GB page-locked |
-| `spine-read-threads` | `K3_SPINE_READ_THREADS` | auto (default), 2, 8, 16 |
+| `spine-read-threads` | `K3_SPINE_READ_THREADS` | auto (default), 8, 16, 32 |
 | `expert-read-threads` | `K3_EXPERT_READ_THREADS` | auto (default), 2, 8, 16 |
 
 The knobs run in this order, and each winner is saved before the next knob starts, so the reader counts are measured
