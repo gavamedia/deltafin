@@ -32,7 +32,12 @@ pub(crate) const MIN_GAIN: f64 = 0.03;
 
 /// The only settings a calibration file may set. A saved file can never
 /// inject anything else into a run's environment.
-const CALIBRATED_SETTINGS: &[&str] = &["K3_CUDA_EXPERT_TIER", "K3_CUDA_EXPERT_TIER_PIN_GB"];
+const CALIBRATED_SETTINGS: &[&str] = &[
+    "K3_CUDA_EXPERT_TIER",
+    "K3_CUDA_EXPERT_TIER_PIN_GB",
+    "K3_SPINE_READ_THREADS",
+    "K3_EXPERT_READ_THREADS",
+];
 
 /// What a calibration is valid for: platform, accelerator kind, card memory,
 /// host memory and CPU count. The GPU's name is not visible before a provider
@@ -188,6 +193,8 @@ impl Knob {
     }
 }
 
+/// Knobs in the order they are calibrated. Each knob's winner is saved
+/// before the next starts, so later knobs are measured on top of it.
 fn knobs() -> Vec<Knob> {
     let tier = |label, pin_gb| Candidate {
         label,
@@ -196,7 +203,7 @@ fn knobs() -> Vec<Knob> {
             ("K3_CUDA_EXPERT_TIER_PIN_GB", pin_gb),
         ],
     };
-    vec![Knob {
+    let mut knobs = vec![Knob {
         name: "cuda-tier",
         description: "the host-RAM expert tier on CUDA and its page-locked share",
         candidates: vec![
@@ -211,7 +218,28 @@ fn knobs() -> Vec<Knob> {
             tier("on-48gb", "48"),
             tier("on-64gb", "64"),
         ],
-    }]
+    }];
+    // Reads move bytes only, so the thread count cannot change output; the
+    // automatic count depends on the host and the drives, hence `auto`.
+    let threads = |knob: &'static str, setting: &'static str, description: &'static str| {
+        let candidate = |label, value| Candidate { label, environment: vec![(setting, value)] };
+        Knob {
+            name: knob,
+            description,
+            candidates: vec![candidate("auto", "auto"), candidate("2", "2"), candidate("8", "8")],
+        }
+    };
+    knobs.push(threads(
+        "spine-read-threads",
+        "K3_SPINE_READ_THREADS",
+        "readers streaming the non-resident spine layers",
+    ));
+    knobs.push(threads(
+        "expert-read-threads",
+        "K3_EXPERT_READ_THREADS",
+        "readers loading expert spans from disk",
+    ));
+    knobs
 }
 
 #[derive(Debug, Clone)]
@@ -658,6 +686,15 @@ mod tests {
         );
         assert_eq!(saved.date, "2026-10-19");
         assert!(saved_for_key(document.as_object().unwrap(), "other").is_none());
+    }
+
+    #[test]
+    fn knob_settings_are_all_calibrated_names() {
+        for knob in knobs() {
+            for name in knob.owned_settings() {
+                assert!(CALIBRATED_SETTINGS.contains(&name), "{} owns {name}", knob.name);
+            }
+        }
     }
 
     #[test]

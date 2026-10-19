@@ -46,5 +46,11 @@ ordinary `deltafin run` children with the drafters off, so the time goes to whol
 | Knob | Settings | Values |
 |---|---|---|
 | `cuda-tier` | `K3_CUDA_EXPERT_TIER`, `K3_CUDA_EXPERT_TIER_PIN_GB` | off (default); on with 32, 48 or 64 GB page-locked |
+| `spine-read-threads` | `K3_SPINE_READ_THREADS` | auto (default), 2, 8 |
+| `expert-read-threads` | `K3_EXPERT_READ_THREADS` | auto (default), 2, 8 |
+
+The knobs run in this order, and each winner is saved before the next knob starts, so the reader counts are measured
+with the chosen tier. `auto` in either reader variable asks for the automatic count over a saved one; so does an
+explicit `--spine-read-threads` on the command line.
 
 `deltafin calibrate --dry-run` measures and prints without saving. Delete the file to return to the defaults.

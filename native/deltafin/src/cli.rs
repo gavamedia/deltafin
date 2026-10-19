@@ -76,7 +76,7 @@ Benchmark options:\n\
   --model-root PATH      Deltafin install/model root (default: current directory)\n\
 \n\
 Calibrate options (measure machine-dependent settings, save winners for this host):\n\
-  --knob NAME            Calibrate only NAME (repeatable; default: all; known: cuda-tier)\n\
+  --knob NAME            Calibrate only NAME (repeatable; default: all; known: cuda-tier, spine-read-threads, expert-read-threads)\n\
   --rounds N             Runs per value, in alternating order (default: 3)\n\
   --max-new N            Generated tokens per run (default: 48)\n\
   --warmup-steps N       Decode steps excluded from the speed (default: 8)\n\

@@ -199,7 +199,7 @@ the CUDA MoE kernel is on the critical path.
 2. §1 steps 2–3.
 3. §4.
 4. §2, §5, §6 as measurements justify.
-5. §9: startup probes and `deltafin calibrate` (cuda-tier) done; thread knobs next.
+5. §9: startup probes and `deltafin calibrate` (tier, spine and expert readers) done; wider reader counts next.
 
 ---
 
@@ -283,5 +283,18 @@ warmup steps (~1.9 h):
 The order 64 < 48 < 32 < off holds in each round, although the default alone moved 9.5 % between rounds. A 1-round,
 10-token smoke run had picked 48 GB (9.23 vs 9.47); short runs pick noise. The 64 GB arm started with 59.6 GiB of
 pin candidates and ran, so the locked bound on this host lies between ~60 and 86.5 GiB; values above 64 are not
-offered. Next knobs: `K3_SPINE_READ_THREADS` and `K3_GEMV_THREADS`. Switching knobs inside a running engine, as
-Strata's `strata_tune` does, would save the ~2 min of load and first token per run.
+offered.
+
+Then the reader counts, measured on top of the saved tier (3 rounds × 48 tokens each, ~2.6 h). Reads move bytes only,
+and every run reproduced the reference completion:
+
+| Knob | auto (here 4) | 2 | 8 |
+|---|---|---|---|
+| `K3_SPINE_READ_THREADS` | 10.162 | 13.331 | **8.709** (−14.3 %) |
+| `K3_EXPERT_READ_THREADS` (spine at 8) | 8.666 | 9.367 | **8.341** (−3.8 %) |
+
+Both orders held in every round. Together with the tier the reference host went from 11.33 to 8.34 s/token
+(−26 %) with no code change in the decode path, only settings. 8 is the largest count offered and the spine trend
+had not flattened, so 12 and 16 are the next values to try. `K3_GEMV_THREADS` was skipped: on CUDA the experts run on
+the device, so the CPU expert threads sit idle. Switching knobs inside a running engine, as Strata's `strata_tune`
+does, would save the ~2 min of load and first token per run.

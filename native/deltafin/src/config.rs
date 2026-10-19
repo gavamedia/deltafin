@@ -23,6 +23,11 @@ pub fn parse_spine_read_threads(raw: &str) -> Result<usize> {
     Ok(workers)
 }
 
+/// `auto` asks for the automatic value, as if the variable were unset.
+fn is_auto(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("auto")
+}
+
 pub fn parse_expert_read_threads(raw: &str) -> Result<usize> {
     let workers = raw
         .parse::<usize>()
@@ -434,7 +439,9 @@ impl RuntimeConfig {
             .spine_read_threads
             .map(Ok)
             .or_else(|| {
-                environment("K3_SPINE_READ_THREADS").map(|raw| parse_spine_read_threads(&raw))
+                environment("K3_SPINE_READ_THREADS")
+                    .filter(|raw| !is_auto(raw))
+                    .map(|raw| parse_spine_read_threads(&raw))
             })
             .transpose()?;
         let spine_fd_cache = environment("K3_SPINE_FDCACHE")
@@ -461,6 +468,7 @@ impl RuntimeConfig {
             .map(parse_provider_resident_layers)
             .transpose()?;
         let expert_read_threads = environment("K3_EXPERT_READ_THREADS")
+            .filter(|raw| !is_auto(raw))
             .as_deref()
             .map(parse_expert_read_threads)
             .transpose()?;
@@ -1030,6 +1038,16 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn auto_reader_counts_mean_unset() {
+        let config = RuntimeConfig::resolve(arguments(), |name| {
+            matches!(name, "K3_SPINE_READ_THREADS" | "K3_EXPERT_READ_THREADS").then(|| " AUTO ".into())
+        })
+        .unwrap();
+        assert_eq!(config.spine_read_threads, None);
+        assert_eq!(config.expert_read_threads, None);
     }
 
     #[test]

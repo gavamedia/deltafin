@@ -1312,6 +1312,18 @@ impl NativeTargetEngine {
         crate::calibration::report_applied(calibration.as_ref(), &calibration_host_key);
         let cuda_expert_tier = configured_cuda_expert_tier(calibration.as_ref())?;
         let cuda_tier_pin_bytes = configured_cuda_tier_pin_bytes(calibration.as_ref())?;
+        let spine_read_threads = calibrated_read_threads(
+            config.spine_read_threads,
+            calibration.as_ref(),
+            "K3_SPINE_READ_THREADS",
+            crate::config::parse_spine_read_threads,
+        )?;
+        let expert_read_threads = calibrated_read_threads(
+            config.expert_read_threads,
+            calibration.as_ref(),
+            "K3_EXPERT_READ_THREADS",
+            crate::config::parse_expert_read_threads,
+        )?;
         let cache_host = probe_host_memory();
         let source_layer_bytes = program.int8_stream_layer_bytes()?;
         let spine_cache = configured_spine_cache_plan(
@@ -1478,7 +1490,7 @@ impl NativeTargetEngine {
         })
         .flatten();
         let expert_reader_workers =
-            configured_expert_reader_workers(config.expert_read_threads, storage_drives);
+            configured_expert_reader_workers(expert_read_threads, storage_drives);
         let metal_expert_retire_hook: Option<BufferRetireHook> =
             (expert_backend == ResolvedExpertBackend::Metal).then(|| {
                 let session = provider.lease();
@@ -1778,7 +1790,7 @@ impl NativeTargetEngine {
             }
         };
         let spine_reader_workers = configured_spine_reader_workers(
-            config.spine_read_threads,
+            spine_read_threads,
             // The measured six-reader tuple belongs to automatic streaming.
             // An explicit cache override keeps the portable reader default
             // unless its independent thread override was also supplied.
@@ -1788,7 +1800,7 @@ impl NativeTargetEngine {
             max_buffer_length,
         );
         // Each extra drive needs its own queue depth to stream its share.
-        let spine_reader_workers = if config.spine_read_threads.is_none() && storage_drives > 1 {
+        let spine_reader_workers = if spine_read_threads.is_none() && storage_drives > 1 {
             (spine_reader_workers + 2 * (storage_drives - 1))
                 .min(crate::config::MAX_SPINE_READ_THREADS)
         } else {
@@ -5828,6 +5840,24 @@ fn configured_complete_expert_union() -> Result<bool> {
     resolve_complete_expert_union(configured.as_deref())
 }
 
+/// A reader thread count: the command line or environment, else the
+/// calibrated value, else `None` for the automatic count. `auto` in the
+/// environment asks for the automatic count over a calibrated one.
+fn calibrated_read_threads(
+    configured: Option<usize>,
+    calibration: Option<&SavedCalibration>,
+    name: &str,
+    parse: fn(&str) -> Result<usize>,
+) -> Result<Option<usize>> {
+    if configured.is_some() {
+        return Ok(configured);
+    }
+    match crate::calibration::setting(calibration, name)? {
+        Some(raw) if !raw.trim().eq_ignore_ascii_case("auto") => parse(raw.trim()).map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn configured_cuda_expert_tier(calibration: Option<&SavedCalibration>) -> Result<bool> {
     let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERT_TIER")?;
     resolve_cuda_expert_tier(configured.as_deref())
@@ -9490,6 +9520,21 @@ mod tests {
             stop_after_transaction(Some(StopReason::MaxNew), true),
             Some(StopReason::Interrupted)
         );
+    }
+
+    #[test]
+    fn calibrated_read_threads_yield_to_explicit_values_and_auto() {
+        let parse = crate::config::parse_spine_read_threads;
+        let name = "K3_TEST_UNSET_CALIBRATED_READ_THREADS";
+        let saved = |value: &str| SavedCalibration {
+            settings: [(name.to_owned(), value.to_owned())].into(),
+            date: String::new(),
+        };
+        assert_eq!(calibrated_read_threads(None, None, name, parse).unwrap(), None);
+        assert_eq!(calibrated_read_threads(None, Some(&saved("8")), name, parse).unwrap(), Some(8));
+        assert_eq!(calibrated_read_threads(Some(3), Some(&saved("8")), name, parse).unwrap(), Some(3));
+        assert_eq!(calibrated_read_threads(None, Some(&saved("auto")), name, parse).unwrap(), None);
+        assert!(calibrated_read_threads(None, Some(&saved("99")), name, parse).is_err());
     }
 
     #[test]
