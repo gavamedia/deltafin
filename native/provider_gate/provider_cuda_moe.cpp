@@ -30,6 +30,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime_api.h>
 #if defined(_WIN32)
 #include <malloc.h>
@@ -1621,6 +1622,54 @@ CudaLinkProbe cuda_probe_host_to_device(const at::Device& device) {
   return result;
 }
 
+namespace {
+
+class SideStreamCopier final : public CudaCopyStream {
+ public:
+  explicit SideStreamCopier(const at::Device& device)
+      : device_(device),
+        side_(c10::cuda::getStreamFromPool(false, device.index())) {
+    const c10::cuda::CUDAGuard guard(device);
+    if (cudaEventCreateWithFlags(&queued_, cudaEventDisableTiming) !=
+        cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      throw std::runtime_error("cudaEventCreateWithFlags failed");
+    }
+  }
+
+  ~SideStreamCopier() override { cudaEventDestroy(queued_); }
+
+  SideStreamCopier(const SideStreamCopier&) = delete;
+  SideStreamCopier& operator=(const SideStreamCopier&) = delete;
+
+  void copy_blocking(at::Tensor& target, const at::Tensor& source) override {
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const auto current = c10::cuda::getCurrentCUDAStream(device_.index());
+    if (cudaEventRecord(queued_, current.stream()) != cudaSuccess ||
+        cudaStreamWaitEvent(side_.stream(), queued_, 0) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      throw std::runtime_error("ordering a side-stream copy after the compute stream failed");
+    }
+    const c10::cuda::CUDAStreamGuard stream_guard(side_);
+    // A blocking copy synchronizes the side stream before returning.
+    target.copy_(source, false);
+  }
+
+ private:
+  at::Device device_;
+  c10::cuda::CUDAStream side_;
+  cudaEvent_t queued_ = nullptr;
+};
+
+}  // namespace
+
+std::unique_ptr<CudaCopyStream> cuda_copy_stream(const at::Device& device) {
+  if (!device.is_cuda() || !device.has_index()) {
+    throw std::invalid_argument("a CUDA copy stream requires an indexed CUDA device");
+  }
+  return std::make_unique<SideStreamCopier>(device);
+}
+
 #else
 
 CudaLinkProbe cuda_probe_host_to_device(const at::Device& device) {
@@ -1628,6 +1677,10 @@ CudaLinkProbe cuda_probe_host_to_device(const at::Device& device) {
     throw std::invalid_argument("CUDA link probe requires a CUDA device");
   }
   throw std::runtime_error("the CUDA link probe is unavailable in this provider build");
+}
+
+std::unique_ptr<CudaCopyStream> cuda_copy_stream(const at::Device&) {
+  throw std::runtime_error("CUDA copy streams are unavailable in this provider build");
 }
 
 #endif

@@ -37,6 +37,7 @@ const CALIBRATED_SETTINGS: &[&str] = &[
     "K3_CUDA_EXPERT_TIER_PIN_GB",
     "K3_SPINE_READ_THREADS",
     "K3_EXPERT_READ_THREADS",
+    "K3_CUDA_SPINE_STAGE",
 ];
 
 /// What a calibration is valid for: platform, accelerator kind, card memory,
@@ -234,6 +235,17 @@ fn knobs() -> Vec<Knob> {
     };
     // On the reference host spine readers plateau from 8 to 32 and 2 lost by
     // 25 %; 32 stays offered for hosts with more drive parallelism.
+    knobs.push(Knob {
+        name: "cuda-spine-stage",
+        description: "uploading each spine layer on a side stream while the previous one computes",
+        candidates: ["off", "on"]
+            .into_iter()
+            .map(|value| Candidate {
+                label: value,
+                environment: vec![("K3_CUDA_SPINE_STAGE", value)],
+            })
+            .collect(),
+    });
     knobs.push(threads(
         "spine-read-threads",
         "K3_SPINE_READ_THREADS",

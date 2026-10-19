@@ -10,6 +10,7 @@
 use crate::error::{DeltafinError, Result};
 use crate::program::LayerSpinePlan;
 use crate::provider::{BoundSpineLayerReport, NativeProviderSession, SpineLayerRetention};
+use std::thread::JoinHandle;
 use crate::spine_source_use::{ReclaimAdmission, SpineSourceUseController};
 use crate::storage::{
     LayerBuffers, ReadPriority, ReadStats, ReadTicket, Reader, UnifiedBufferHooks,
@@ -44,7 +45,38 @@ pub struct SpineBindStats {
 
 struct PendingRead {
     layer: u32,
-    ticket: ReadTicket,
+    source: PendingSource,
+}
+
+enum PendingSource {
+    Ticket(ReadTicket),
+    /// A thread that waits for the read and then stages the layer on the
+    /// provider, so its upload overlaps the current layer's compute.
+    Staging(JoinHandle<StagedRead>),
+}
+
+struct StagedRead {
+    read: Result<(LayerBuffers, ReadStats)>,
+    /// Why the provider refused to stage; the bind then uploads as usual.
+    stage_error: Option<DeltafinError>,
+}
+
+impl PendingRead {
+    fn wait(self) -> Result<(LayerBuffers, ReadStats, Option<DeltafinError>)> {
+        match self.source {
+            PendingSource::Ticket(ticket) => {
+                ticket.wait().map(|(buffers, read)| (buffers, read, None))
+            }
+            PendingSource::Staging(handle) => {
+                let staged = handle
+                    .join()
+                    .map_err(|_| DeltafinError::new("the spine stager thread panicked"))?;
+                staged
+                    .read
+                    .map(|(buffers, read)| (buffers, read, staged.stage_error))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +105,8 @@ pub struct SpinePipeline {
     /// borrowed slab is unused, no read, bind, or source-use transition may
     /// recycle this pipeline's arenas in the current process.
     poisoned: bool,
+    /// Stage each transient layer's upload as soon as its read lands (CUDA).
+    staging: bool,
 }
 
 impl SpinePipeline {
@@ -124,7 +158,19 @@ impl SpinePipeline {
             provider_identity: None,
             source_uses: SpineSourceUseController::default(),
             poisoned: false,
+            staging: false,
         })
+    }
+
+    /// Upload every transient layer on a provider side stream as soon as its
+    /// read lands, while the layer before it computes. The provider must hold
+    /// two transient layers at once.
+    pub fn enable_staging(&mut self) {
+        self.staging = true;
+    }
+
+    pub fn staging(&self) -> bool {
+        self.staging
     }
 
     fn require_healthy(&self) -> Result<()> {
@@ -173,17 +219,44 @@ impl SpinePipeline {
             .filter(|binding| binding.layer == layer)
     }
 
-    fn next_pending(&self, next: Option<&LayerSpinePlan>) -> Result<Option<PendingRead>> {
-        next.filter(|plan| self.retained(plan.layer()).is_none())
-            .map(|plan| {
-                self.reader
-                    .submit(plan.read_plan(), ReadPriority::Demand)
-                    .map(|ticket| PendingRead {
-                        layer: plan.layer(),
-                        ticket,
-                    })
+    /// Submit the next layer's read. `generation` is the one its bind will
+    /// take, which a staged upload must carry.
+    fn next_pending(
+        &self,
+        provider: &NativeProviderSession,
+        next: Option<&LayerSpinePlan>,
+        generation: u64,
+    ) -> Result<Option<PendingRead>> {
+        let Some(plan) = next.filter(|plan| self.retained(plan.layer()).is_none()) else {
+            return Ok(None);
+        };
+        let ticket = self.reader.submit(plan.read_plan(), ReadPriority::Demand)?;
+        let layer = plan.layer();
+        // Retained layers bind once into the prefix; only transient ones stage.
+        if !self.staging || layer < self.resident_prefix_target {
+            return Ok(Some(PendingRead {
+                layer,
+                source: PendingSource::Ticket(ticket),
+            }));
+        }
+        let session = provider.lease();
+        let descriptors = plan.descriptors().to_vec();
+        let handle = std::thread::Builder::new()
+            .name(format!("deltafin-spine-stage-{layer}"))
+            .spawn(move || {
+                let read = ticket.wait();
+                let stage_error = read.as_ref().ok().and_then(|(buffers, _)| {
+                    session
+                        .stage_spine_layer(layer, generation, &descriptors, buffers)
+                        .err()
+                });
+                StagedRead { read, stage_error }
             })
-            .transpose()
+            .map_err(|error| DeltafinError::new(format!("start the spine stager: {error}")))?;
+        Ok(Some(PendingRead {
+            layer,
+            source: PendingSource::Staging(handle),
+        }))
     }
 
     /// Start the first layer read. A pipeline may have only one unpublished
@@ -201,7 +274,9 @@ impl SpinePipeline {
         }
         self.pending = Some(PendingRead {
             layer: plan.layer(),
-            ticket: self.reader.submit(plan.read_plan(), ReadPriority::Demand)?,
+            source: PendingSource::Ticket(
+                self.reader.submit(plan.read_plan(), ReadPriority::Demand)?,
+            ),
         });
         Ok(())
     }
@@ -274,7 +349,8 @@ impl SpinePipeline {
                 )));
             }
             let prefetch_started = profile.then(Instant::now);
-            let next_pending = self.next_pending(next)?;
+            let next_pending =
+                self.next_pending(provider, next, self.generation.saturating_add(1))?;
             let next_prefetch_submit = profiled_elapsed(prefetch_started);
             let next_prefetch_started = next_pending.is_some();
             self.pending = next_pending;
@@ -324,21 +400,28 @@ impl SpinePipeline {
             Some(pending) => pending,
             None => PendingRead {
                 layer: current.layer(),
-                ticket: self
-                    .reader
-                    .submit(current.read_plan(), ReadPriority::Demand)?,
+                source: PendingSource::Ticket(
+                    self.reader
+                        .submit(current.read_plan(), ReadPriority::Demand)?,
+                ),
             },
         };
 
+        // With staging this also waits for the layer's upload to finish.
         let read_wait_started = profile.then(Instant::now);
-        let (buffers, read) = pending.ticket.wait()?;
+        let (buffers, read, stage_error) = pending.wait()?;
         let read_wait = profiled_elapsed(read_wait_started);
+        if let Some(error) = stage_error {
+            eprintln!("[native] CUDA spine staging off: {error}");
+            self.staging = false;
+        }
         // This is the already-selected next layer in a serialized target
         // pass, not speculative work. Demand admission lets a two-slot arena
         // hold current upload + next read without deadlocking behind the
         // unrelated-prefetch reserve. Already-retained successors need no I/O.
         let prefetch_started = profile.then(Instant::now);
-        let next_pending = self.next_pending(next)?;
+        let next_pending =
+            self.next_pending(provider, next, self.generation.saturating_add(2))?;
         let next_prefetch_submit = profiled_elapsed(prefetch_started);
         let generation = self
             .generation

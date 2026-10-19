@@ -141,6 +141,32 @@ which exceeds 92 × 16 spans and is unexplained.
   (`STRATA_ADAPT_OVERLAP`). Measured: RTX A4000 **+5.6% to +8.3%**, Tesla P100 +4.4%, but RTX 5070 on Windows
   **−2.6%** and an RTX 5090 Laptop **−21%**. It is per-machine, so it must ship opt-in and be measured locally.
 
+### Implemented and measured (2026-10-19): spine staging, `K3_CUDA_SPINE_STAGE`
+
+The per-layer profile on the reference host (saved calibration, last token) put the serial spine upload at ~30 ms of
+a ~95 ms layer, next to ~40 ms of expert reads and ~16 ms of expert kernels, so the spine upload was the overlap
+target rather than the expert copies. New ABI `deltafin_provider_stage_spine_layer_v1`: a thread waits for the next
+layer's read and uploads it outside the session lock; the bind of that layer and generation publishes the staged slot
+instead of uploading. Only fully quantized transient layers stage (exact-BF16 matrices prepare through the session's
+shared projector); the planner reserves a second transient layer of VRAM.
+
+The first version ran the whole upload on a side stream. Output stayed byte-identical but decode fell to 14.2–15.2
+s/token (from 8.7–9.2), with 100–200 ms stalls inside attention: the side stream's allocator pool cannot reuse the
+compute stream's cached blocks, and K3's layers differ in size, so it kept growing segments in a nearly full card.
+The kept version allocates on the compute stream and moves only the copies to the side stream, each after an event on
+the compute stream (so no queued kernel can still read reused memory). ABBA, 24 tokens, all four outputs identical:
+
+| Order | on | off | off | on |
+|---|---|---|---|---|
+| s/token | 10.238 | 9.033 | 8.717 | 9.783 |
+
+On −11 %. The upload left `bind_upload` (60 s per run) but reappeared as `read_wait` (43–46 s): the next layer's read
+itself ends only ~8 ms before the current layer does, so staging can hide just that sliver, while the side-stream
+copies slowed the expert reads (+15 s) and kernels (+6 s) through the shared link. On this host the spine read sets
+the pace. Reading through the file cache instead (`K3_SPINE_STREAM_NOCACHE=off`) changed nothing (8.84/9.08 vs
+8.84/9.14): on Windows the streaming policy is a no-op, the reads already come from the file cache. Staging stays
+opt-in, and `deltafin calibrate` offers it as `cuda-spine-stage` for hosts whose spine reads keep ahead.
+
 ---
 
 ## 3. CPU thread count and placement — expected bit-exact, verify
@@ -200,6 +226,7 @@ the CUDA MoE kernel is on the critical path.
 3. §4.
 4. §2, §5, §6 as measurements justify.
 5. §9: startup probes and `deltafin calibrate` (tier, spine and expert readers) done; spine readers plateau from 8 to 32.
+6. §2: spine staging implemented, −11 % on the reference host, opt-in and calibrated.
 
 ---
 

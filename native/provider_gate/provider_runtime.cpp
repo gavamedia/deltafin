@@ -773,6 +773,12 @@ struct Session {
   std::uint64_t resident_spine_storage_bytes = 0;
   std::unique_ptr<SpineLayerSlot> transient_spine_layer;
   std::uint64_t last_spine_generation = 0;
+  // CUDA spine staging: the stager uploads the next transient layer through a
+  // side-stream copier, and the bind naming its layer and generation
+  // publishes it. Uploads serialize on `spine_stage_mutex`, never on `mutex`,
+  // which guards only the hand-off of `staged_spine_layer`.
+  std::mutex spine_stage_mutex;
+  std::unique_ptr<SpineLayerSlot> staged_spine_layer;
   std::array<std::unique_ptr<SpineLayerSlot>, 2> target_global_groups;
   std::unique_ptr<deltafin::provider_internal::TargetTailWeights> target_tail;
   // Each slot is published at most once, after its complete authoritative
@@ -1514,6 +1520,25 @@ std::vector<SpineUploadRun> plan_spine_uploads(
   return runs;
 }
 
+// Set while the spine stager uploads: the copier its copies go through.
+thread_local deltafin::provider_internal::CudaCopyStream* t_spine_copy_stream =
+    nullptr;
+
+class SpineCopyStreamScope {
+ public:
+  explicit SpineCopyStreamScope(
+      std::unique_ptr<deltafin::provider_internal::CudaCopyStream> copier)
+      : copier_(std::move(copier)) {
+    t_spine_copy_stream = copier_.get();
+  }
+  ~SpineCopyStreamScope() { t_spine_copy_stream = nullptr; }
+  SpineCopyStreamScope(const SpineCopyStreamScope&) = delete;
+  SpineCopyStreamScope& operator=(const SpineCopyStreamScope&) = delete;
+
+ private:
+  std::unique_ptr<deltafin::provider_internal::CudaCopyStream> copier_;
+};
+
 at::Tensor upload_spine_cpu(const at::Tensor& source_cpu,
                             const std::uint64_t expected_elements,
                             const at::ScalarType target_type,
@@ -1531,7 +1556,11 @@ at::Tensor upload_spine_cpu(const at::Tensor& source_cpu,
   at::Tensor uploaded = at::empty(
       {static_cast<std::int64_t>(expected_elements)},
       at::TensorOptions().dtype(target_type).device(device));
-  uploaded.copy_(source_cpu, false);
+  if (t_spine_copy_stream != nullptr && device.is_cuda()) {
+    t_spine_copy_stream->copy_blocking(uploaded, source_cpu);
+  } else {
+    uploaded.copy_(source_cpu, false);
+  }
   const bool matching_device = uploaded.device().type() == device.type() &&
       (!device.has_index() || uploaded.device().index() == device.index());
   if (!uploaded.is_contiguous() || uploaded.dim() != 1 ||
@@ -4423,6 +4452,7 @@ extern "C" int32_t deltafin_provider_session_destroy_v1(
     session->tickets.clear();
     session->caches.clear();
     session->tensors.clear();
+    session->staged_spine_layer.reset();
     session->transient_spine_layer.reset();
     session->spine_source_uses.clear();
     for (auto& layer : session->resident_spine_layers) {
@@ -4929,13 +4959,29 @@ extern "C" int32_t deltafin_provider_bind_spine_layer_v1(
         descriptors, request->layer_index, mla_shape,
         session->selected.kind);
 
-    // Build one entirely detached candidate through the same representation-
-    // aware uploader used by globals and V2 borrowing. On CPU, large original
-    // BF16 matrices remain provider-owned uint16 checkpoint bits; norms and
-    // [1,H] residual weights are losslessly promoted to fp32.
-    auto staged = upload_validated_spine_payload(
-        *request, descriptors, *session, request->layer_index,
-        gather_mla_inputs, true, false);
+    // A layer the stager uploaded for exactly this bind is published as is;
+    // anything else it holds is stale, was never read, and is dropped.
+    std::unique_ptr<SpineLayerSlot> staged;
+    bool from_stage = false;
+    if (session->staged_spine_layer != nullptr) {
+      if (!retain &&
+          session->staged_spine_layer->layer_index == request->layer_index &&
+          session->staged_spine_layer->generation == request->generation) {
+        staged = std::move(session->staged_spine_layer);
+        from_stage = true;
+      } else {
+        session->staged_spine_layer.reset();
+      }
+    }
+    // Otherwise build one entirely detached candidate through the same
+    // representation-aware uploader used by globals and V2 borrowing. On CPU,
+    // large original BF16 matrices remain provider-owned uint16 checkpoint
+    // bits; norms and [1,H] residual weights are losslessly promoted to fp32.
+    if (!from_stage) {
+      staged = upload_validated_spine_payload(
+          *request, descriptors, *session, request->layer_index,
+          gather_mla_inputs, true, false);
+    }
 
     DeltafinProviderBindSpineLayerReportV1 produced = {};
     produced.struct_size = sizeof(produced);
@@ -4980,6 +5026,84 @@ extern "C" int32_t deltafin_provider_bind_spine_layer_v1(
       maybe_publish_compact_pilot_router(*session, *published);
     }
     *report = produced;
+  });
+}
+
+extern "C" int32_t deltafin_provider_stage_spine_layer_v1(
+    const DeltafinProviderBindSpineLayerRequestV1* request, char* error,
+    const size_t error_capacity) {
+  return ffi_guard(error, error_capacity, [&] {
+    if (request == nullptr) {
+      throw std::invalid_argument("provider stage-spine request is null");
+    }
+    require_header(request->struct_size, sizeof(*request),
+                   request->abi_version, "provider stage-spine request");
+    if (request->flags != 0 || !all_zero(request->reserved)) {
+      throw std::invalid_argument(
+          "provider stage-spine takes transient layers only and no flags");
+    }
+    if (request->layer_index >= kK3Layers || request->generation == 0) {
+      throw std::invalid_argument(
+          "provider stage-spine layer/generation is outside its contract");
+    }
+    validate_spine_buffer(request->quantized, request->quantized_length,
+                          "quantized");
+    validate_spine_buffer(request->scales, request->scales_length, "scales");
+    validate_spine_buffer(request->other, request->other_length, "other");
+    auto descriptors = validate_spine_descriptors(*request);
+    // Exact-BF16 matrices prepare through the session's shared projector,
+    // which only a locked bind may use; such a layer uploads at its bind.
+    if (std::any_of(descriptors.begin(), descriptors.end(),
+                    [](const ValidatedSpineDescriptor& descriptor) {
+                      return descriptor.raw.encoding ==
+                                 DELTAFIN_PROVIDER_SPINE_RAW_BF16_V1 &&
+                          descriptor.shape.size() == 2 &&
+                          descriptor.shape[0] > 1;
+                    })) {
+      throw std::invalid_argument(
+          "provider stage-spine takes quantized layers only");
+    }
+    const auto session = find_session(request->session);
+    const c10::InferenceMode inference_guard;
+    std::lock_guard<std::mutex> stage_lock(session->spine_stage_mutex);
+    bool gather_mla_inputs = false;
+    {
+      std::lock_guard<std::mutex> lock(session->mutex);
+      session->require_open();
+      if (!session->selected.device.is_cuda()) {
+        throw std::invalid_argument(
+            "provider stage-spine requires the selected CUDA provider");
+      }
+      if (request->generation <= session->last_spine_generation ||
+          request->layer_index < session->resident_spine_prefix_layers) {
+        throw std::invalid_argument(
+            "provider stage-spine generation/layer conflicts with published state");
+      }
+      const auto mla_shape = (session->flags & kSyntheticMlaFlag) != 0
+          ? deltafin::provider_internal::MlaShape::small_canary()
+          : deltafin::provider_internal::MlaShape::k3();
+      gather_mla_inputs = should_gather_mla_input_weights(
+          descriptors, request->layer_index, mla_shape,
+          session->selected.kind);
+      session->staged_spine_layer.reset();
+    }
+    // The uploader reads only the session's immutable device and flags. Its
+    // allocations and any device work stay on this thread's current (compute)
+    // stream; only the host-to-device copies move to the side stream.
+    std::unique_ptr<SpineLayerSlot> staged;
+    {
+      const SpineCopyStreamScope copies(
+          deltafin::provider_internal::cuda_copy_stream(
+              session->selected.device));
+      staged = upload_validated_spine_payload(
+          *request, descriptors, *session, request->layer_index,
+          gather_mla_inputs, true, false);
+    }
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->require_open();
+    if (request->generation > session->last_spine_generation) {
+      session->staged_spine_layer = std::move(staged);
+    }
   });
 }
 

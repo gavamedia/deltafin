@@ -92,6 +92,24 @@ struct CudaLinkProbe {
 [[nodiscard]] CudaLinkProbe cuda_probe_host_to_device(const at::Device& device);
 
 /*
+ * Host-to-device copies on a pooled side stream, so a background thread's
+ * uploads run beside the compute stream instead of queueing behind it. The
+ * target stays allocated from the calling thread's current stream, whose
+ * cached memory it then reuses; each copy therefore first waits until that
+ * stream has passed everything queued so far, after which no queued kernel
+ * can still read memory the target reuses.
+ */
+class CudaCopyStream {
+ public:
+  virtual ~CudaCopyStream() = default;
+  /* Copies `source` into `target` and returns once the copy is complete. */
+  virtual void copy_blocking(at::Tensor& target, const at::Tensor& source) = 0;
+};
+
+[[nodiscard]] std::unique_ptr<CudaCopyStream> cuda_copy_stream(
+    const at::Device& device);
+
+/*
  * True once this process has handed out at least one pinned slab for the given
  * arena, so a borrowed reader-arena view can be marked pinned and its H2D copy
  * becomes a direct DMA instead of a staged pageable transfer. The spine and

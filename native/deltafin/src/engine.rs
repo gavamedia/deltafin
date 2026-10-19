@@ -1696,6 +1696,23 @@ impl NativeTargetEngine {
             },
             None => fixed,
         };
+        // A staged spine layer uploads while the one before it still computes,
+        // so the device holds a second transient layer.
+        let cuda_spine_staging = matches!(device, Device::Cuda(_))
+            && configured_cuda_spine_staging(calibration.as_ref())?;
+        let fixed = if cuda_spine_staging {
+            FixedCosts {
+                host_bytes: fixed.host_bytes,
+                provider_bytes: fixed
+                    .provider_bytes
+                    .checked_add(provider_layer_bytes.iter().copied().max().unwrap_or(0))
+                    .ok_or_else(|| {
+                        DeltafinError::new("CUDA spine staging overflows fixed provider costs")
+                    })?,
+            }
+        } else {
+            fixed
+        };
         let qwen_context_capacity = qwen_context_capacity(context_growth)?;
         let discovered_qwen = if qwen_usable_by_run(config) {
             discover_qwen_plan(
@@ -1817,6 +1834,12 @@ impl NativeTargetEngine {
             cuda_spine_hooks,
         )?;
         spine_pipeline.set_storage_homes(storage_homes.clone());
+        if cuda_spine_staging {
+            spine_pipeline.enable_staging();
+            eprintln!(
+                "[native] CUDA spine staging: on (each transient layer uploads on a side stream while the previous one computes; one more transient layer of VRAM)"
+            );
+        }
 
         // Freeze the session's expert-cache budget before anything can run a
         // target sequence or availability probe (both freeze the policy). An
@@ -5865,6 +5888,15 @@ fn configured_cuda_expert_tier(calibration: Option<&SavedCalibration>) -> Result
 
 /// Opt-in while it is measured: the learned host-RAM tier on the CUDA path,
 /// whose spans upload in place of disk reads.
+fn configured_cuda_spine_staging(calibration: Option<&SavedCalibration>) -> Result<bool> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_SPINE_STAGE")?;
+    match configured.as_deref().map(str::trim) {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(_) => Err(DeltafinError::new("K3_CUDA_SPINE_STAGE must be on or off")),
+    }
+}
+
 fn resolve_cuda_expert_tier(configured: Option<&str>) -> Result<bool> {
     match configured.map(str::trim) {
         None | Some("off") => Ok(false),

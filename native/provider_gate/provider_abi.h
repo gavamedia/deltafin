@@ -1873,6 +1873,20 @@ int32_t deltafin_provider_bind_spine_layer_v2(
     char* error,
     size_t error_capacity);
 
+/*
+ * CUDA only: upload a transient, fully quantized spine layer ahead of its
+ * bind, on a side stream and without holding the session lock, so the copy
+ * runs while the previous layer computes. The request is exactly the later
+ * bind's (flags 0, the same buffers and generation); that bind then publishes
+ * the staged layer instead of uploading it. The call returns once the copy
+ * is complete, so the caller may release its buffers afterwards. A staged
+ * layer that the next bind does not name is discarded.
+ */
+int32_t deltafin_provider_stage_spine_layer_v1(
+    const DeltafinProviderBindSpineLayerRequestV1* request,
+    char* error,
+    size_t error_capacity);
+
 int32_t deltafin_provider_spine_source_use_seal_v2(
     const DeltafinProviderSpineSourceUseRequestV2* request,
     DeltafinProviderSpineSourceUseReportV2* report,

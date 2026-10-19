@@ -2090,6 +2090,11 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn deltafin_provider_stage_spine_layer_v1(
+        request: *const BindSpineLayerRequestV1,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
     fn deltafin_provider_spine_source_use_seal_v2(
         request: *const SpineSourceUseRequestV2,
         report: *mut SpineSourceUseReportV2,
@@ -3119,6 +3124,68 @@ pub(crate) struct SessionInner {
 }
 
 impl SessionInner {
+    /// Upload a transient, fully quantized spine layer ahead of its bind, on a
+    /// CUDA side stream, so the copy overlaps the previous layer's compute.
+    /// The bind of the same layer and generation then publishes it; the
+    /// buffers may be released once this returns. Safe to call from a thread
+    /// other than the one running the layer.
+    pub(crate) fn stage_spine_layer(
+        &self,
+        layer_index: u32,
+        generation: u64,
+        descriptors: &[SpineTensorDescriptorV1],
+        buffers: &LayerBuffers,
+    ) -> Result<()> {
+        if !matches!(self.device, Device::Cuda(_)) {
+            return Err(DeltafinError::new(
+                "spine staging requires a CUDA provider session",
+            ));
+        }
+        if descriptors.is_empty() || descriptors.len() > 64 {
+            return Err(DeltafinError::new(
+                "native spine staging needs 1..64 descriptors",
+            ));
+        }
+        let component = |kind: BufferKind, bytes: &[u8]| {
+            if bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                buffers.pointer(kind)
+            }
+        };
+        let quantized = buffers.quantized();
+        let scales = buffers.scales();
+        let other = buffers.other();
+        let request = BindSpineLayerRequestV1 {
+            struct_size: size_of::<BindSpineLayerRequestV1>() as u32,
+            abi_version: ABI_VERSION,
+            session: self.handle,
+            layer_index,
+            flags: 0,
+            generation,
+            descriptors: descriptors.as_ptr(),
+            descriptor_count: descriptors.len() as u64,
+            quantized: component(BufferKind::Quantized, quantized),
+            quantized_length: quantized.len() as u64,
+            scales: component(BufferKind::Scales, scales),
+            scales_length: scales.len() as u64,
+            other: component(BufferKind::Other, other),
+            other_length: other.len() as u64,
+            reserved: [0; 4],
+        };
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: descriptors and the three LayerBuffers allocations stay live
+        // through this call, which returns only after the provider's copy of
+        // them has completed; nothing retains the caller's memory after it.
+        let status = unsafe {
+            deltafin_provider_stage_spine_layer_v1(&request, error.as_mut_ptr(), error.len())
+        };
+        if status != 0 {
+            return Err(ffi_error("native provider stage spine layer", &error));
+        }
+        Ok(())
+    }
+
     pub(crate) fn flush_metal_expert_cache(&self) -> Result<()> {
         if self.device != Device::Mps {
             return Err(DeltafinError::new(
