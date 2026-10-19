@@ -131,6 +131,22 @@ Open: whether a larger locked share (48–64 GB, with a larger page file) keeps 
 from free RAM rather than free commit; expert demand rises from 25.8 to 30.7 GB/token after token 48 in every arm,
 which exceeds 92 × 16 spans and is unexplained.
 
+### Estimated from the heat histogram (2026-10-19): not worth building here
+
+Before steps 2–3, the persisted histogram (`k3-meta/expert_heat.v1.bin`, 3,885 passes on the reference host) gives
+the best case of a heat-seeded static cache: the share of each token's routed experts that the top-N experts by heat
+cover, in sample (the held-out share was ~10 points lower at 40 GB in BRAINSTORM-SPEED.md).
+
+| Top N by heat | 100 | 200 | 393 | 786 | 1,500 | 2,345 | 3,647 |
+|---|---|---|---|---|---|---|---|
+| Share of routed experts | 5.2 % | 9.3 % | 15.2 % | 23.3 % | 32.9 % | 40.8 % | 49.8 % |
+
+393 experts is what the 16 GB card's envelope holds. With the calibrated RAM tier on, those same hot experts are
+already page-locked in host RAM, so a VRAM hit saves one ~0.5 ms upload of a 16.7 MB span, not a disk read: ~220 hits
+are ~0.1 s/token, about 1 %, against the ~11 % the same VRAM earns as resident spine layers. Frequency-aware admission
+therefore stays unbuilt for cards below one token's expert set; it matters for the 48–96 GB cards that keep their
+cache, which this host cannot measure.
+
 ---
 
 ## 2. Copy/compute overlap on the CUDA path — bit-exact, opt-in
@@ -227,6 +243,7 @@ the CUDA MoE kernel is on the critical path.
 4. §2, §5, §6 as measurements justify.
 5. §9: startup probes and `deltafin calibrate` (tier, spine and expert readers) done; spine readers plateau from 8 to 32.
 6. §2: spine staging implemented, −11 % on the reference host, opt-in and calibrated.
+7. §1: estimated at ~1 % on a 16 GB card with the tier on; not built.
 
 ---
 
