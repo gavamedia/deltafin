@@ -199,7 +199,7 @@ the CUDA MoE kernel is on the critical path.
 2. §1 steps 2–3.
 3. §4.
 4. §2, §5, §6 as measurements justify.
-5. §9: startup probes done; `deltafin calibrate` next, starting with the locked tier share.
+5. §9: startup probes and `deltafin calibrate` (cuda-tier) done; thread knobs next.
 
 ---
 
@@ -259,12 +259,29 @@ So page-locked host memory is counted as the GPU's shared memory, but neither th
 budget, nor VRAM headroom explains a bound between 53.5 and 86.5 GiB. `K3_CUDA_EXPERT_TIER_PIN_GB` stays a measured
 ceiling (default 32) and is the first candidate for the offline calibration below.
 
-### Plan: `deltafin calibrate`
+### Implemented: `deltafin calibrate`
 
-Built on `deltafin benchmark`, with Strata's rules (alternating order, median, 3 % margin, hardware key, defaults
-restored, a failed start loses) and Deltafin's exact-output oracle on every arm. Every Deltafin knob is read at startup,
-so every value costs a start: ~5–6 min per 24-token run on the reference host, ~17 min for a 96-token tier run.
-Candidates, in order: the locked tier share (bisect 32 → 86 GB, ~1.7 h), `K3_SPINE_READ_THREADS` and
-`K3_GEMV_THREADS` (~1–1.5 h each). Run-to-run noise on one setting reached 7 % (11.81 vs 12.60 s/token), above the 3 %
-margin, so fewer rounds would pick noise. Switching knobs inside a running engine, as Strata's `strata_tune` does,
-would save the ~2 min of load and first token per run.
+`deltafin calibrate [--knob NAME] [--rounds N] [--max-new N] [--warmup-steps N] [--device D] [--dry-run]` runs
+`deltafin run` as a child once per value and round, with Strata's rules: alternating order (the direction flips each
+round), median of the steady decode s/token after the warmup steps, a value must beat the default by 3 %, a value
+whose start fails loses, and a completion that differs from the default's is a hard error. The winners go to
+`k3-meta/calibration.v1.json` under a host key (OS, device, VRAM and RAM rounded to GiB, CPU count); a knob whose
+default wins has its settings removed. Every start reads the file, prints what it applied, and an explicit environment
+value still wins. Only settings on a whitelist are ever read back. `deltafin benchmark` was not reused because it
+does not run on Windows; the event-stream measurement is shared with it.
+
+The first knob is `cuda-tier`: off, or on with 32 / 48 / 64 GB locked. Reference host, 3 rounds × 48 tokens, 8
+warmup steps (~1.9 h):
+
+| Value | Round 1 | Round 2 | Round 3 | Median |
+|---|---|---|---|---|
+| off (default) | 10.572 | 11.328 | 11.575 | 11.328 |
+| on, 32 GB | 10.417 | 10.188 | 10.911 | 10.417 |
+| on, 48 GB | 10.312 | 10.169 | 10.455 | 10.312 |
+| on, 64 GB | 10.022 | 9.653 | 10.185 | **10.022** (−11.5 %) |
+
+The order 64 < 48 < 32 < off holds in each round, although the default alone moved 9.5 % between rounds. A 1-round,
+10-token smoke run had picked 48 GB (9.23 vs 9.47); short runs pick noise. The 64 GB arm started with 59.6 GiB of
+pin candidates and ran, so the locked bound on this host lies between ~60 and 86.5 GiB; values above 64 are not
+offered. Next knobs: `K3_SPINE_READ_THREADS` and `K3_GEMV_THREADS`. Switching knobs inside a running engine, as
+Strata's `strata_tune` does, would save the ~2 min of load and first token per run.

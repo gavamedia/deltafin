@@ -61,6 +61,7 @@ use crate::program::{
     GlobalSpinePlan, LayerSpinePlan, PackedSpineCatalog, SourceLayout, SpineRepresentation,
     TargetProgram, WeightDType, WeightStorage,
 };
+use crate::calibration::SavedCalibration;
 use crate::provider::{
     CUDA_EXPERT_CACHE_MAX_EXPERTS, CudaExpertCachePolicy, CudaLinkProbe, NativeProvider,
     NativeProviderInventory, NativeProviderMemorySnapshot, NativeProviderSession, ProviderTensor,
@@ -1098,6 +1099,8 @@ pub struct NativeTargetEngine {
     device_selection_policy: DeviceSelectionPolicy,
     expert_backend: ResolvedExpertBackend,
     expert_cpu_threads: usize,
+    /// The machine identity `deltafin calibrate` files its results under.
+    calibration_host_key: String,
     ngram_drafter: NgramDraftSource,
     /// The optional proposal slot: EAGLE-3.1 when installed, else DSpark.
     dspark: DSparkRuntime<NativeDraftBackend>,
@@ -1245,8 +1248,6 @@ impl NativeTargetEngine {
         let speculative_max_drafts = configured_speculative_max_drafts()?;
         let complete_expert_union = configured_complete_expert_union()?;
         let cuda_expert_cache_ceiling = configured_cuda_expert_cache_ceiling()?;
-        let cuda_expert_tier = configured_cuda_expert_tier()?;
-        let cuda_tier_pin_bytes = configured_cuda_tier_pin_bytes()?;
 
         // Resolve the root once. All subordinate paths derive from this stable
         // absolute spelling instead of repeating current-directory lookups.
@@ -1300,6 +1301,17 @@ impl NativeTargetEngine {
         if matches!(device, Device::Cuda(_)) {
             warn_on_small_commit_headroom(cache_capabilities.total_bytes);
         }
+        // Settings `deltafin calibrate` measured on this machine replace the
+        // defaults; an explicit environment value still wins.
+        let calibration_host_key = crate::calibration::host_key(
+            &device.to_string(),
+            cache_capabilities.total_bytes,
+            probe_host_memory().physical_bytes,
+        );
+        let calibration = crate::calibration::load(&model_root, &calibration_host_key);
+        crate::calibration::report_applied(calibration.as_ref(), &calibration_host_key);
+        let cuda_expert_tier = configured_cuda_expert_tier(calibration.as_ref())?;
+        let cuda_tier_pin_bytes = configured_cuda_tier_pin_bytes(calibration.as_ref())?;
         let cache_host = probe_host_memory();
         let source_layer_bytes = program.int8_stream_layer_bytes()?;
         let spine_cache = configured_spine_cache_plan(
@@ -1864,6 +1876,7 @@ impl NativeTargetEngine {
             device_selection_policy: device_selection.policy,
             expert_backend,
             expert_cpu_threads,
+            calibration_host_key,
             ngram_drafter: NgramDraftSource::default(),
             dspark,
             qwen,
@@ -4417,6 +4430,7 @@ impl NativeTargetEngine {
                 stop_reason_name(generation.stop),
                 completion_text,
                 serde_json::json!({
+                    "calibration_host_key": self.calibration_host_key,
                     "qwen_state": self.qwen.state.to_string(),
                     "qwen": {
                         "reserved_provider_bytes": self.qwen.reserved_provider_bytes,
@@ -5814,14 +5828,8 @@ fn configured_complete_expert_union() -> Result<bool> {
     resolve_complete_expert_union(configured.as_deref())
 }
 
-fn configured_cuda_expert_tier() -> Result<bool> {
-    let configured = std::env::var_os("K3_CUDA_EXPERT_TIER")
-        .map(|raw| {
-            raw.into_string().map_err(|_| {
-                DeltafinError::new("K3_CUDA_EXPERT_TIER must be valid UTF-8 and on or off")
-            })
-        })
-        .transpose()?;
+fn configured_cuda_expert_tier(calibration: Option<&SavedCalibration>) -> Result<bool> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERT_TIER")?;
     resolve_cuda_expert_tier(configured.as_deref())
 }
 
@@ -5908,14 +5916,8 @@ fn commit_headroom_warning(available: u64, limit: u64, device_total: u64) -> Opt
 /// measured ceiling rather than one derived at startup.
 const DEFAULT_CUDA_TIER_PIN_BYTES: u64 = 32_000_000_000;
 
-fn configured_cuda_tier_pin_bytes() -> Result<u64> {
-    let configured = std::env::var_os("K3_CUDA_EXPERT_TIER_PIN_GB")
-        .map(|raw| {
-            raw.into_string().map_err(|_| {
-                DeltafinError::new("K3_CUDA_EXPERT_TIER_PIN_GB must be valid UTF-8 and a decimal GB value")
-            })
-        })
-        .transpose()?;
+fn configured_cuda_tier_pin_bytes(calibration: Option<&SavedCalibration>) -> Result<u64> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERT_TIER_PIN_GB")?;
     resolve_cuda_tier_pin_bytes(configured.as_deref())
 }
 

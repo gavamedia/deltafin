@@ -38,6 +38,8 @@ pub mod benchmark;
 #[cfg(feature = "runtime")]
 pub mod cache_warm;
 #[cfg(feature = "runtime")]
+mod calibration;
+#[cfg(feature = "runtime")]
 mod cli;
 #[cfg(feature = "runtime")]
 mod config;

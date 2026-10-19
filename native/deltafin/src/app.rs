@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::cli::{
-    BenchmarkArgs, Command, ConvertExpertsScale4Args, ConvertSpineInt8Args, DoctorArgs,
+    BenchmarkArgs, CalibrateArgs, Command, ConvertExpertsScale4Args, ConvertSpineInt8Args, DoctorArgs,
     FetchWeightsArgs, PopulateStorageHomeArgs, SetupArgs, WarmExpertCacheArgs,
 };
 use crate::config::RuntimeConfig;
@@ -81,6 +81,7 @@ fn run() -> Result<()> {
         }
         Command::Upgrade => crate::upgrade::run(),
         Command::Benchmark(arguments) => run_native_benchmark(arguments),
+        Command::Calibrate(arguments) => run_calibration(arguments),
         Command::Setup(arguments) => {
             // Only a completed installation reports the runtime. `--dry-run`
             // promises it created nothing, and `--check` is an offline audit;
@@ -361,6 +362,7 @@ fn command_requires_native_runtime_preflight(command: &Command) -> bool {
         Command::Run(_)
         | Command::Serve(_)
         | Command::Benchmark(_)
+        | Command::Calibrate(_)
         | Command::Setup(_)
         | Command::PackSpine(_)
         | Command::SetupDSpark(_)
@@ -423,6 +425,19 @@ fn run_native_benchmark(arguments: BenchmarkArgs) -> Result<()> {
         })?
     );
     require_successful_benchmark(&report)
+}
+
+fn run_calibration(arguments: CalibrateArgs) -> Result<()> {
+    let root = fetch_model_root(arguments.model_root.as_deref())?;
+    let mut options = crate::calibration::CalibrateOptions::new(root);
+    options.knobs = arguments.knobs;
+    options.rounds = arguments.rounds;
+    options.max_new_tokens = arguments.max_new_tokens;
+    options.warmup_steps = arguments.warmup_steps;
+    options.device = arguments.device;
+    options.timeout = Duration::from_nanos(arguments.timeout_ns);
+    options.dry_run = arguments.dry_run;
+    crate::calibration::run(&options)
 }
 
 fn run_populate_storage_home(arguments: PopulateStorageHomeArgs) -> Result<()> {

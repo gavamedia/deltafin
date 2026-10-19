@@ -10,6 +10,7 @@ Usage:\n\
   deltafin [run] [OPTIONS]\n\
   deltafin serve [OPTIONS]\n\
   deltafin benchmark [OPTIONS]\n\
+  deltafin calibrate [OPTIONS]\n\
   deltafin doctor [--runtime-only | --model-root PATH]\n\
   deltafin upgrade\n\
   deltafin setup [--dry-run | --check] [--full | --stream] [--include-qwen] [--workers N] [--model-root PATH]\n\
@@ -72,6 +73,16 @@ Benchmark options:\n\
   --expect-text TEXT     Exact completion-text oracle\n\
   --output-dir PATH      New evidence directory (default: bench-results/native-...)\n\
   --keep-going           Continue after an invalid run\n\
+  --model-root PATH      Deltafin install/model root (default: current directory)\n\
+\n\
+Calibrate options (measure machine-dependent settings, save winners for this host):\n\
+  --knob NAME            Calibrate only NAME (repeatable; default: all; known: cuda-tier)\n\
+  --rounds N             Runs per value, in alternating order (default: 3)\n\
+  --max-new N            Generated tokens per run (default: 48)\n\
+  --warmup-steps N       Decode steps excluded from the speed (default: 8)\n\
+  --device DEVICE        Device for the runs (default: auto)\n\
+  --timeout SECONDS      Kill a run after this long; it then loses (default: 3600)\n\
+  --dry-run              Measure and print, save nothing\n\
   --model-root PATH      Deltafin install/model root (default: current directory)\n\
 \n\
 Doctor options:\n\
@@ -450,6 +461,7 @@ pub enum Command {
     Run(RunArgs),
     Serve(ServeArgs),
     Benchmark(BenchmarkArgs),
+    Calibrate(CalibrateArgs),
     Setup(SetupArgs),
     PackSpine(PackSpineArgs),
     SetupDSpark(SetupDSparkArgs),
@@ -512,6 +524,9 @@ where
     } else if values.first().is_some_and(|value| value == "benchmark") {
         values.remove(0);
         return parse_benchmark(&values).map(Command::Benchmark);
+    } else if values.first().is_some_and(|value| value == "calibrate") {
+        values.remove(0);
+        return parse_calibrate(&values).map(Command::Calibrate);
     } else if values.first().is_some_and(|value| value == "setup") {
         values.remove(0);
         return parse_setup(&values).map(Command::Setup);
@@ -637,6 +652,7 @@ fn is_subcommand(value: &str) -> bool {
         "run"
             | "serve"
             | "benchmark"
+            | "calibrate"
             | "doctor"
             | "upgrade"
             | "setup"
@@ -677,6 +693,81 @@ fn parse_doctor(values: &[String]) -> Result<DoctorArgs> {
         ));
     }
     Ok(doctor)
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CalibrateArgs {
+    pub knobs: Vec<String>,
+    pub rounds: usize,
+    pub max_new_tokens: u64,
+    pub warmup_steps: usize,
+    pub device: Option<String>,
+    pub timeout_ns: u64,
+    pub dry_run: bool,
+    pub model_root: Option<PathBuf>,
+}
+
+impl Default for CalibrateArgs {
+    fn default() -> Self {
+        Self {
+            knobs: Vec::new(),
+            rounds: 3,
+            max_new_tokens: 48,
+            warmup_steps: 8,
+            device: None,
+            timeout_ns: 3_600_000_000_000,
+            dry_run: false,
+            model_root: None,
+        }
+    }
+}
+
+fn parse_calibrate(values: &[String]) -> Result<CalibrateArgs> {
+    let mut calibrate = CalibrateArgs::default();
+    let mut index = 0;
+    while index < values.len() {
+        let option = values[index].as_str();
+        match option {
+            "--knob" => calibrate.knobs.push(take_value(values, &mut index, option)?),
+            "--rounds" => {
+                let value = positive_u64(&take_value(values, &mut index, option)?, "--rounds")?;
+                calibrate.rounds = usize::try_from(value)
+                    .map_err(|_| DeltafinError::new("--rounds does not fit this host"))?;
+            }
+            "--max-new" => {
+                calibrate.max_new_tokens =
+                    positive_u64(&take_value(values, &mut index, option)?, "--max-new")?;
+            }
+            "--warmup-steps" => {
+                let raw = take_value(values, &mut index, option)?;
+                calibrate.warmup_steps = raw.parse::<usize>().map_err(|_| {
+                    DeltafinError::new("--warmup-steps must be a non-negative integer")
+                })?;
+            }
+            "--device" => calibrate.device = Some(take_value(values, &mut index, option)?),
+            "--timeout" | "--timeout-seconds" => {
+                calibrate.timeout_ns =
+                    positive_duration_ns(&take_value(values, &mut index, option)?, "--timeout")?;
+            }
+            "--dry-run" => calibrate.dry_run = true,
+            "--model-root" => {
+                calibrate.model_root = Some(take_value(values, &mut index, option)?.into());
+            }
+            "-h" | "--help" => return Err(DeltafinError::new(HELP)),
+            _ => {
+                return Err(DeltafinError::new(format!(
+                    "unknown calibrate argument {option:?}; run deltafin --help"
+                )));
+            }
+        }
+        index += 1;
+    }
+    if u64::try_from(calibrate.warmup_steps).map_or(true, |steps| steps >= calibrate.max_new_tokens) {
+        return Err(DeltafinError::new(
+            "--warmup-steps must be below --max-new, or no decode step is left to measure",
+        ));
+    }
+    Ok(calibrate)
 }
 
 fn parse_benchmark(values: &[String]) -> Result<BenchmarkArgs> {

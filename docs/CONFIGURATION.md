@@ -28,3 +28,23 @@ Normal operation needs no environment overrides. The most useful controls are:
 | `K3_EXPERT_EARLY_DRAIN` | `off` | start each missing expert's matmul as its own bytes land instead of after the layer's whole miss set has been read (single-position Metal decode). Scheduling only — the router still selects the experts, their fp32 weights, and the order they are reduced in, so output cannot depend on disk timing. Off by default because it measured as a clean null on the reference host; see docs/OPTIMIZATIONS.md before turning it on |
 
 The quality guard rejects fewer than 16 experts, non-fp32 target activations and approximation switches. Original BF16 remains the automatic resident authority. Optional paths must validate their device, ABI, shapes, memory and correctness before activation.
+
+## Machine calibration
+
+Some defaults are right for the machine they were measured on and wrong for another. `deltafin calibrate` measures
+those settings on this machine and saves the winners in `k3-meta/calibration.v1.json`, under a key made of the
+platform, accelerator, card memory, host memory and CPU count. Later starts on a machine with the same key use the
+saved values in place of the defaults and say so at startup; an environment variable still overrides a saved value.
+
+Each value is run `--rounds` times (default 3) in alternating order, and the median steady decode speed decides. A
+value is kept only when it decodes more than 3% faster than the default; a value whose run fails (for example out of
+memory) loses. Every run must reproduce the first run's completion exactly, or the calibration stops. The runs are
+ordinary `deltafin run` children with the drafters off, so the time goes to whole starts: about 2 hours for the
+`cuda-tier` knob on a 16 GB card at ~10 s/token. The evidence (each run's events and logs) is kept under
+`bench-results/calibrate-*`.
+
+| Knob | Settings | Values |
+|---|---|---|
+| `cuda-tier` | `K3_CUDA_EXPERT_TIER`, `K3_CUDA_EXPERT_TIER_PIN_GB` | off (default); on with 32, 48 or 64 GB page-locked |
+
+`deltafin calibrate --dry-run` measures and prints without saving. Delete the file to return to the defaults.
