@@ -38,6 +38,7 @@ const CALIBRATED_SETTINGS: &[&str] = &[
     "K3_SPINE_READ_THREADS",
     "K3_EXPERT_READ_THREADS",
     "K3_CUDA_SPINE_STAGE",
+    "K3_CUDA_EXPERT_PREFETCH",
 ];
 
 /// What a calibration is valid for: platform, accelerator kind, card memory,
@@ -243,6 +244,17 @@ fn knobs() -> Vec<Knob> {
             .map(|value| Candidate {
                 label: value,
                 environment: vec![("K3_CUDA_SPINE_STAGE", value)],
+            })
+            .collect(),
+    });
+    knobs.push(Knob {
+        name: "cuda-expert-prefetch",
+        description: "reading the next layer's likely expert misses during the current layer",
+        candidates: ["off", "on"]
+            .into_iter()
+            .map(|value| Candidate {
+                label: value,
+                environment: vec![("K3_CUDA_EXPERT_PREFETCH", value)],
             })
             .collect(),
     });

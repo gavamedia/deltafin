@@ -1101,6 +1101,8 @@ pub struct NativeTargetEngine {
     expert_cpu_threads: usize,
     /// The machine identity `deltafin calibrate` files its results under.
     calibration_host_key: String,
+    /// CUDA reads the next layer's likely misses ahead (`K3_CUDA_EXPERT_PREFETCH`).
+    cuda_expert_prefetch: bool,
     ngram_drafter: NgramDraftSource,
     /// The optional proposal slot: EAGLE-3.1 when installed, else DSpark.
     dspark: DSparkRuntime<NativeDraftBackend>,
@@ -1558,19 +1560,39 @@ impl NativeTargetEngine {
         // must never trigger a remote fetch. CUDA uses its separate provider-
         // owned cache plan and requires one contiguous miss slab, so the
         // scattered host-span path is intentionally limited to CPU/Metal.
+        //
+        // CUDA may opt in with `K3_CUDA_EXPERT_PREFETCH=on`: the next layer's
+        // likely misses (the previous token's routes there, minus what the
+        // host tier holds) are read during the current layer into their own
+        // page-locked one-expert slots, and the CUDA miss plan takes a hit's
+        // span instead of reading it.
+        let cuda_expert_prefetch = matches!(
+            expert_backend,
+            ResolvedExpertBackend::Cuda | ResolvedExpertBackend::CudaAuto
+        ) && experts.layout() == ExpertStorageLayout::RawV1
+            && configured_cuda_expert_prefetch(calibration.as_ref())?;
         let expert_prefetch_enabled = experts.lazy_missing_files() == 0
-            && matches!(
+            && (matches!(
                 expert_backend,
                 ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
-            );
+            ) || cuda_expert_prefetch);
         let expert_prefetch_reader = expert_prefetch_enabled
             .then(|| {
-                Reader::with_arena_capacity_and_retire_hook(
-                    expert_reader_workers,
-                    EXPERT_PREFETCH_ARENA_SLOTS,
-                    metal_expert_retire_hook.clone(),
-                )
-                .map(|mut reader| {
+                let reader = if cuda_expert_prefetch {
+                    Reader::with_arena_capacity_and_hooks(
+                        expert_reader_workers,
+                        EXPERT_PREFETCH_ARENA_SLOTS,
+                        None,
+                        make_pinned_hooks(1),
+                    )
+                } else {
+                    Reader::with_arena_capacity_and_retire_hook(
+                        expert_reader_workers,
+                        EXPERT_PREFETCH_ARENA_SLOTS,
+                        metal_expert_retire_hook.clone(),
+                    )
+                };
+                reader.map(|mut reader| {
                     reader.set_storage_homes(storage_homes.clone());
                     reader
                 })
@@ -1579,15 +1601,31 @@ impl NativeTargetEngine {
         // The gate governs only speculative reads, so it exists exactly when
         // the speculative reader does; `K3_PILOT_GATE=off` keeps the legacy
         // ungoverned scheduler with no governor in the loop.
-        let pilot_gate = expert_prefetch_enabled
-            .then(|| {
-                PilotGate::new(
-                    config.pilot_gate,
-                    config.pilot_gate_threshold,
-                    config.pilot_gate_warmup,
-                )
-            })
-            .flatten();
+        // CUDA has no PILOT hints and no legacy schedule to preserve, so its
+        // governor is always on, with the previous-token predictor alone.
+        let pilot_gate = if cuda_expert_prefetch {
+            PilotGate::new(
+                crate::config::PilotGateRequest::On,
+                config.pilot_gate_threshold,
+                config.pilot_gate_warmup,
+            )
+            .map(PilotGate::without_pilot_hints)
+        } else {
+            expert_prefetch_enabled
+                .then(|| {
+                    PilotGate::new(
+                        config.pilot_gate,
+                        config.pilot_gate_threshold,
+                        config.pilot_gate_warmup,
+                    )
+                })
+                .flatten()
+        };
+        if cuda_expert_prefetch {
+            eprintln!(
+                "[native] CUDA expert prefetch: on (next layer's likely misses from the previous token's routes, read during the current layer)"
+            );
+        }
 
         // Ordinary Reader slabs allocate lazily; the optional compact wide
         // expert slab above is already reflected in the live host snapshot.
@@ -1627,7 +1665,8 @@ impl NativeTargetEngine {
             .checked_add(verify_snapshots.bytes_per_kda_generation)
             .and_then(|bytes| bytes.checked_add(dspark_reserve))
             .and_then(|bytes| {
-                bytes.checked_add(if expert_prefetch_enabled {
+                // CUDA prefetch predicts from the previous token, not PILOT.
+                bytes.checked_add(if expert_prefetch_enabled && !cuda_expert_prefetch {
                     TARGET_PILOT_RESERVE_BYTES
                 } else {
                     0
@@ -1867,7 +1906,7 @@ impl NativeTargetEngine {
         // participated in residency selection, and before the first global or
         // layer bind. Its predictions remain scheduling-only; the independent
         // authoritative K3 mailbox still decides all executed experts.
-        if expert_prefetch_enabled {
+        if expert_prefetch_enabled && !cuda_expert_prefetch {
             let admission = provider.enable_target_pilot()?;
             if admission.reserve_bytes != TARGET_PILOT_RESERVE_BYTES {
                 return Err(DeltafinError::new(
@@ -1912,6 +1951,7 @@ impl NativeTargetEngine {
             expert_backend,
             expert_cpu_threads,
             calibration_host_key,
+            cuda_expert_prefetch,
             ngram_drafter: NgramDraftSource::default(),
             dspark,
             qwen,
@@ -2080,10 +2120,10 @@ impl NativeTargetEngine {
             ));
         }
         let prefetch_expected = self.experts.lazy_missing_files() == 0
-            && matches!(
+            && (matches!(
                 self.expert_backend,
                 ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
-            );
+            ) || self.cuda_expert_prefetch);
         if self.expert_prefetch_reader.is_some() != prefetch_expected
             || self
                 .expert_prefetch_reader
@@ -5888,6 +5928,15 @@ fn configured_cuda_expert_tier(calibration: Option<&SavedCalibration>) -> Result
 
 /// Opt-in while it is measured: the learned host-RAM tier on the CUDA path,
 /// whose spans upload in place of disk reads.
+fn configured_cuda_expert_prefetch(calibration: Option<&SavedCalibration>) -> Result<bool> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERT_PREFETCH")?;
+    match configured.as_deref().map(str::trim) {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(_) => Err(DeltafinError::new("K3_CUDA_EXPERT_PREFETCH must be on or off")),
+    }
+}
+
 fn configured_cuda_spine_staging(calibration: Option<&SavedCalibration>) -> Result<bool> {
     let configured = crate::calibration::setting(calibration, "K3_CUDA_SPINE_STAGE")?;
     match configured.as_deref().map(str::trim) {
@@ -6123,9 +6172,13 @@ fn execute_target_sequence(
     // 0's compute and both layers' spine binds. Same admission machinery,
     // same fail-soft ticket handling, same authoritative demand path.
     let mut pending_expert_prefetch = match (pilot_gate.as_deref_mut(), expert_prefetch_reader) {
-        (Some(gate), Some(reader)) => gate
-            .plan_sequence_start()
-            .and_then(|plan| try_schedule_expert_prefetch(experts, reader, plan)),
+        (Some(gate), Some(reader)) => gate.plan_sequence_start().and_then(|plan| {
+            if matches!(expert_backend, TargetExpertBackend::Auto | TargetExpertBackend::Cuda) {
+                try_schedule_cuda_expert_prefetch(experts, reader, plan, expert_pin_tier)
+            } else {
+                try_schedule_expert_prefetch(experts, reader, plan)
+            }
+        }),
         _ => None,
     };
     for (index, current) in layers.iter().enumerate() {
@@ -6351,6 +6404,83 @@ where
         drain(ticket);
     }
     submitted
+}
+
+/// Submit one-expert speculative reads for `plan`'s experts that the host
+/// tier does not already hold. Unlike the CPU/Metal path any number may be
+/// left, since tier-resident guesses need no read; `None` when none is.
+fn try_schedule_cuda_expert_prefetch(
+    experts: &RawExpertCorpus,
+    reader: &Reader,
+    plan: ExpertPrefetchPlan,
+    expert_pin_tier: Option<&ExpertPinTier>,
+) -> Option<ExpertPrefetchSet> {
+    let layer = plan.target_layer();
+    let mut tickets = Vec::with_capacity(plan.expert_ids().len());
+    for &expert in plan.expert_ids() {
+        if expert_pin_tier.is_some_and(|tier| tier.lookup(layer, expert).is_some()) {
+            continue;
+        }
+        match experts.try_submit_local_prefetch_one(reader, layer, expert) {
+            Ok(Some(ticket))
+                if ticket.layer() == layer
+                    && ticket.expert_ids() == [expert]
+                    && ticket.layout() == experts.layout() =>
+            {
+                tickets.push((expert, ticket));
+            }
+            // A full arena or any refusal ends the guesses here; those
+            // already submitted stay useful.
+            _ => break,
+        }
+    }
+    (!tickets.is_empty()).then_some(ExpertPrefetchSet {
+        target_layer: layer,
+        tickets,
+    })
+}
+
+/// Split a due prefetch against this layer's misses that must be read: the
+/// settled hits, ascending, and the cancelled losers, which the caller drains
+/// after its demand read. A hit whose read failed is dropped and becomes an
+/// ordinary demand miss.
+fn take_cuda_prefetch_hits(
+    prefetch: Option<ExpertPrefetchSet>,
+    layer: u32,
+    needed: &[u16],
+    experts: &RawExpertCorpus,
+) -> (Vec<ExpertUnionReadBatch>, Vec<(u16, ExpertUnionReadTicket)>) {
+    let Some(prefetch) = prefetch else {
+        return (Vec::new(), Vec::new());
+    };
+    if prefetch.target_layer != layer {
+        prefetch.cancel_and_drain();
+        return (Vec::new(), Vec::new());
+    }
+    let (hit_tickets, losers): (Vec<_>, Vec<_>) = prefetch
+        .tickets
+        .into_iter()
+        .partition(|(expert, _)| needed.contains(expert));
+    for (_, ticket) in &losers {
+        ticket.cancel_unclaimed();
+    }
+    let span_bytes = experts.layout().expert_span_bytes();
+    let mut hits = hit_tickets
+        .into_iter()
+        .filter_map(|(expert, ticket)| match ticket.wait() {
+            Ok(batch)
+                if batch.layer() == layer
+                    && batch.expert_ids() == [expert]
+                    && batch.layout() == experts.layout()
+                    && batch.buffers().other().len() == span_bytes =>
+            {
+                Some(batch)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    hits.sort_unstable_by_key(|batch| batch.expert_ids()[0]);
+    (hits, losers)
 }
 
 fn try_schedule_expert_prefetch(
@@ -7063,11 +7193,8 @@ fn finish_expert_mailbox(
             backend,
             TargetExpertBackend::Auto | TargetExpertBackend::Cuda
         ) {
-            if expert_prefetch_reader.is_some() || pending_expert_prefetch.is_some() {
-                return Err(DeltafinError::new(
-                    "CUDA expert planning cannot share the scattered host-prefetch path",
-                ));
-            }
+            let due_prefetch =
+                take_due_expert_prefetch(pending_expert_prefetch, mailbox.layer_index());
             let planning_started = profile.as_ref().map(|_| Instant::now());
             let plan = sequence.plan_expert_tile(
                 mailbox,
@@ -7097,11 +7224,27 @@ fn finish_expert_mailbox(
                 .iter()
                 .map(|&expert| expert_pin_tier.and_then(|tier| tier.lookup(layer, expert)))
                 .collect();
-            let streamed: Vec<u16> = plan
+            let not_in_tier: Vec<u16> = plan
                 .missing_experts()
                 .iter()
                 .zip(&tier_spans)
                 .filter_map(|(&expert, span)| span.is_none().then_some(expert))
+                .collect();
+            // Misses read ahead during the previous layer take their span
+            // from the prefetch; wrong guesses still queued are cancelled.
+            let (prefetched, prefetch_losers) =
+                take_cuda_prefetch_hits(due_prefetch, layer, &not_in_tier, experts);
+            for batch in &prefetched {
+                promote_from_batch(expert_pin_tier, layer, batch);
+            }
+            let streamed: Vec<u16> = not_in_tier
+                .iter()
+                .copied()
+                .filter(|expert| {
+                    prefetched
+                        .binary_search_by_key(expert, |batch| batch.expert_ids()[0])
+                        .is_err()
+                })
                 .collect();
             let misses = if streamed.is_empty() {
                 None
@@ -7118,11 +7261,30 @@ fn finish_expert_mailbox(
                 promote_from_batch(expert_pin_tier, layer, &batch);
                 Some(batch)
             };
+            // Losers already inside a read finish only now, after the demand
+            // read they could have delayed; their slots return to the arena.
+            for (_, ticket) in prefetch_losers {
+                ticket.drain_cancelled();
+            }
+            // Start the next layer's guesses before this layer's kernels, so
+            // they read through the kernels and the next spine bind.
+            let final_tile = first_row
+                .checked_add(tile.row_count)
+                .is_some_and(|end| end == mailbox.position_count());
+            if final_tile && pending_expert_prefetch.is_none() {
+                if let (Some(reader), Some(gate)) =
+                    (expert_prefetch_reader, pilot_gate.as_deref_mut())
+                {
+                    *pending_expert_prefetch = gate.admit(layer, None).and_then(|plan| {
+                        try_schedule_cuda_expert_prefetch(experts, reader, plan, expert_pin_tier)
+                    });
+                }
+            }
             add_profile_elapsed(profile.as_deref_mut(), read_started, |profile| {
                 &mut profile.authoritative_expert_read_prefetch_ns
             });
             let kernel_started = profile.as_ref().map(|_| Instant::now());
-            if tier_spans.iter().all(Option::is_none) {
+            if tier_spans.iter().all(Option::is_none) && prefetched.is_empty() {
                 sequence.finish_planned_expert_tile(
                     mailbox,
                     plan,
@@ -7136,11 +7298,18 @@ fn finish_expert_mailbox(
                     .as_ref()
                     .map_or(&[][..], |batch| batch.buffers().other());
                 let mut next_streamed = streamed_bytes.chunks_exact(span_bytes);
-                let spans = tier_spans
+                let spans = plan
+                    .missing_experts()
                     .iter()
-                    .map(|span| match span {
+                    .zip(&tier_spans)
+                    .map(|(expert, span)| match span {
                         Some(span) => Some(&span[..]),
-                        None => next_streamed.next(),
+                        None => match prefetched
+                            .binary_search_by_key(expert, |batch| batch.expert_ids()[0])
+                        {
+                            Ok(index) => Some(prefetched[index].buffers().other()),
+                            Err(_) => next_streamed.next(),
+                        },
                     })
                     .collect::<Option<Vec<&[u8]>>>()
                     .ok_or_else(|| {

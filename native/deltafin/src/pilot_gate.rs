@@ -193,6 +193,10 @@ pub struct PilotGateReport {
 #[derive(Debug)]
 pub(crate) struct PilotGate {
     measure_only: bool,
+    /// False where the provider never produces PILOT hints (CUDA): the
+    /// previous-token predictor then owns every layer once it is warmed,
+    /// instead of waiting for pilot evidence that never comes.
+    pilot_hints: bool,
     threshold: f32,
     warmup: u32,
     layers: Box<[LayerGateState]>,
@@ -211,12 +215,20 @@ impl PilotGate {
         };
         Some(Self {
             measure_only,
+            pilot_hints: true,
             threshold: threshold as f32,
             warmup: warmup.max(1),
             layers: vec![LayerGateState::default(); K3_LAYER_COUNT].into_boxed_slice(),
             outstanding_pilot: None,
             telemetry: PilotGateTelemetry::default(),
         })
+    }
+
+    /// A governor for a provider without PILOT hints: only the
+    /// previous-token predictor, under the same warmup and threshold.
+    pub(crate) fn without_pilot_hints(mut self) -> Self {
+        self.pilot_hints = false;
+        self
     }
 
     /// Score the outstanding prediction(s) for this layer against its
@@ -291,7 +303,7 @@ impl PilotGate {
             });
         }
         let state = self.layers.get(target_layer as usize).copied()?;
-        if self.measure_only || !state.pilot.warmed(self.warmup) {
+        if self.measure_only || (self.pilot_hints && !state.pilot.warmed(self.warmup)) {
             // Legacy behavior while measuring or while evidence accrues: the
             // provider's own prediction, ungated.
             return self.issue(target_layer, pilot, false);

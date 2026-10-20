@@ -361,3 +361,27 @@ was ~1 s/token slower than the same setting in the previous one (8.77 vs 7.72 fo
 within one session only. The limit stays at 32; the calibration offers auto / 8 / 16 / 32. `K3_GEMV_THREADS` was skipped: on CUDA the experts run on
 the device, so the CPU expert threads sit idle. Switching knobs inside a running engine, as Strata's `strata_tune`
 does, would save the ~2 min of load and first token per run.
+
+## 10. CUDA expert prefetch from the previous token — bit-exact, opt-in
+
+Measured 2026-10-20. With the spine upload unhideable (§2), the next serial cost per layer is the expert miss read
+(~40–60 ms of ~95 ms). CUDA had refused speculative expert reads, and PILOT hints exist only on CPU/MPS, so the
+remaining predictor is the previous token's routes at the next layer. A 40-token router trace first: prev-token recall
+38.9 %; of the 1,244 routed experts per token outside the 3,647 hottest (the tier's candidates), it predicts 36.7 %.
+
+`K3_CUDA_EXPERT_PREFETCH=on`: after layer L's demand read and before its kernels, the governor (prev-token only, no
+PILOT) admits L+1's prediction; experts the tier holds are dropped, the rest go to a page-locked one-expert prefetch
+arena. L+1's miss plan takes a settled hit's span instead of reading it, cancels queued losers and drains running ones
+after its demand read. ABBA, 40 tokens, decode over tokens 20–40, all outputs identical:
+
+| Order | off | on | on | off |
+|---|---|---|---|---|
+| s/token | 9.229 | 9.325 | 8.089 | 8.057 |
+
+No gain. The prefetch read 236 GB but demand reads fell only from 569 to 531 GB. A per-layer count showed why: once the
+tier has filled, only 3–10 misses per layer are outside it, the prediction minus the tier leaves 1–9 experts, and
+0–2 of them hit. What repeats from the previous token is the hot set, which the tier already holds; what comes from
+disk is the cold tail the previous token does not predict. It stays opt-in (a host without a tier, or one whose
+streaming reads really bypass the page cache, is where it can pay) and `deltafin calibrate` offers it as
+`cuda-expert-prefetch`. A predictor of the cold tail would have to look at the current hidden state, i.e. PILOT on
+CUDA (its recall on CPU/MPS is ~50 % on average), at a gain bounded by the NVMe idle time inside a layer.
