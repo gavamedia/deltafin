@@ -94,9 +94,21 @@ fn saved_for_key(document: &Map<String, Value>, key: &str) -> Option<SavedCalibr
         .iter()
         .filter(|(name, _)| CALIBRATED_SETTINGS.contains(&name.as_str()))
         .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .filter(|(name, value)| offered(name, value))
         .collect::<BTreeMap<_, _>>();
     let date = host.get("date").and_then(Value::as_str).unwrap_or("?").to_owned();
     Some(SavedCalibration { settings, date })
+}
+
+/// Whether a current knob still offers `value` for `name`. A value an older
+/// calibration chose and later withdrawn (a page-locked tier share that
+/// proved unsafe) falls back to the default instead of being reapplied.
+fn offered(name: &str, value: &str) -> bool {
+    knobs().iter().any(|knob| {
+        knob.candidates.iter().any(|candidate| {
+            candidate.environment.iter().any(|(setting, offered)| *setting == name && *offered == value)
+        })
+    })
 }
 
 /// The value of `name`: the environment when it is set, else the saved
@@ -216,9 +228,12 @@ fn knobs() -> Vec<Knob> {
                     ("K3_CUDA_EXPERT_TIER_PIN_GB", "32"),
                 ],
             },
+            // Locking more fails in `--chat`: 41 GiB locked made a pageable
+            // copy run out of memory at the first draft verifies on a 255 GB
+            // Windows host, while the short calibration run passed. Keep the
+            // candidates below that bound.
+            tier("on-16gb", "16"),
             tier("on-32gb", "32"),
-            tier("on-48gb", "48"),
-            tier("on-64gb", "64"),
         ],
     }];
     // Reads move bytes only, so the thread count cannot change output; the
@@ -700,7 +715,7 @@ mod tests {
                     "date": "2026-10-19",
                     "settings": {
                         "K3_CUDA_EXPERT_TIER": "on",
-                        "K3_CUDA_EXPERT_TIER_PIN_GB": "48",
+                        "K3_CUDA_EXPERT_TIER_PIN_GB": "32",
                         "PATH": "evil",
                         "K3_CUDA_EXPERT_CACHE": 7,
                     }
@@ -712,11 +727,35 @@ mod tests {
             saved.settings,
             BTreeMap::from([
                 ("K3_CUDA_EXPERT_TIER".to_owned(), "on".to_owned()),
-                ("K3_CUDA_EXPERT_TIER_PIN_GB".to_owned(), "48".to_owned()),
+                ("K3_CUDA_EXPERT_TIER_PIN_GB".to_owned(), "32".to_owned()),
             ])
         );
         assert_eq!(saved.date, "2026-10-19");
         assert!(saved_for_key(document.as_object().unwrap(), "other").is_none());
+    }
+
+    #[test]
+    fn withdrawn_saved_values_fall_back_to_the_default() {
+        let document = json!({
+            "schema": CALIBRATION_SCHEMA,
+            "hosts": {
+                "k": {
+                    "settings": {
+                        "K3_CUDA_EXPERT_TIER": "on",
+                        "K3_CUDA_EXPERT_TIER_PIN_GB": "64",
+                        "K3_SPINE_READ_THREADS": "16",
+                    }
+                }
+            }
+        });
+        let saved = saved_for_key(document.as_object().unwrap(), "k").unwrap();
+        assert_eq!(
+            saved.settings,
+            BTreeMap::from([
+                ("K3_CUDA_EXPERT_TIER".to_owned(), "on".to_owned()),
+                ("K3_SPINE_READ_THREADS".to_owned(), "16".to_owned()),
+            ])
+        );
     }
 
     #[test]
