@@ -1246,7 +1246,6 @@ impl NativeTargetEngine {
             inventory.providers,
             inventory.cuda_moe_compiled,
         )?;
-        let expert_cpu_threads = configured_expert_cpu_threads()?;
         let speculative_max_drafts = configured_speculative_max_drafts()?;
         let complete_expert_union = configured_complete_expert_union()?;
         let cuda_expert_cache_ceiling = configured_cuda_expert_cache_ceiling()?;
@@ -1312,6 +1311,9 @@ impl NativeTargetEngine {
         );
         let calibration = crate::calibration::load(&model_root, &calibration_host_key);
         crate::calibration::report_applied(calibration.as_ref(), &calibration_host_key);
+        let expert_backend =
+            calibrated_cuda_experts(expert_backend, config.expert_backend, calibration.as_ref())?;
+        let expert_cpu_threads = configured_expert_cpu_threads(calibration.as_ref())?;
         let cuda_expert_tier = configured_cuda_expert_tier(calibration.as_ref())?;
         let cuda_tier_pin_bytes = configured_cuda_tier_pin_bytes(calibration.as_ref())?;
         let spine_read_threads = calibrated_read_threads(
@@ -1571,11 +1573,12 @@ impl NativeTargetEngine {
             ResolvedExpertBackend::Cuda | ResolvedExpertBackend::CudaAuto
         ) && experts.layout() == ExpertStorageLayout::RawV1
             && configured_cuda_expert_prefetch(calibration.as_ref())?;
-        let expert_prefetch_enabled = experts.lazy_missing_files() == 0
-            && (matches!(
-                expert_backend,
-                ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
-            ) || cuda_expert_prefetch);
+        let expert_prefetch_enabled = expert_prefetch_expected(
+            expert_backend,
+            device,
+            cuda_expert_prefetch,
+            experts.lazy_missing_files(),
+        );
         let expert_prefetch_reader = expert_prefetch_enabled
             .then(|| {
                 let reader = if cuda_expert_prefetch {
@@ -2119,11 +2122,12 @@ impl NativeTargetEngine {
                 "the learned expert pin tier on CUDA requires raw-v1 expert spans",
             ));
         }
-        let prefetch_expected = self.experts.lazy_missing_files() == 0
-            && (matches!(
-                self.expert_backend,
-                ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
-            ) || self.cuda_expert_prefetch);
+        let prefetch_expected = expert_prefetch_expected(
+            self.expert_backend,
+            self.device,
+            self.cuda_expert_prefetch,
+            self.experts.lazy_missing_files(),
+        );
         if self.expert_prefetch_reader.is_some() != prefetch_expected
             || self
                 .expert_prefetch_reader
@@ -3683,6 +3687,15 @@ impl NativeTargetEngine {
             )?;
             let mut counters = NativeRunCounters {
                 storage_at_start: self.storage_bytes(),
+                load: stats
+                    .then(|| {
+                        let ordinal = match self.device {
+                            Device::Cuda(ordinal) => Some(ordinal),
+                            Device::Cpu | Device::Mps => None,
+                        };
+                        crate::load_monitor::LoadMonitor::start(&self.model_root, ordinal)
+                    })
+                    .flatten(),
                 ..NativeRunCounters::default()
             };
             if let Some(stop) = decode.stop_reason() {
@@ -3833,6 +3846,9 @@ impl NativeTargetEngine {
             };
             generated.push(initial_token);
             counters.generated_tokens = counters.generated_tokens.saturating_add(1);
+            if let Some(load) = &counters.load {
+                load.mark_decode();
+            }
             if let Some(events) = events.as_deref_mut() {
                 events.emit_prefill_done_with_profile(
                     elapsed_ns(started),
@@ -5684,6 +5700,8 @@ struct NativeRunCounters {
     /// Reader byte counts when this run started; `--stats` reports the
     /// difference, so a long-lived server reports per request.
     storage_at_start: StorageBytes,
+    /// `--stats` hardware sampling for this run.
+    load: Option<crate::load_monitor::LoadMonitor>,
     target_chunks: u64,
     committed_positions: u64,
     streamed_layer_passes: u64,
@@ -5910,14 +5928,8 @@ fn target_expert_backend(backend: ResolvedExpertBackend) -> TargetExpertBackend 
     }
 }
 
-fn configured_expert_cpu_threads() -> Result<usize> {
-    let configured = std::env::var_os("K3_GEMV_THREADS")
-        .map(|value| {
-            value.into_string().map_err(|_| {
-                DeltafinError::new("K3_GEMV_THREADS must be valid UTF-8 and a positive integer")
-            })
-        })
-        .transpose()?;
+fn configured_expert_cpu_threads(calibration: Option<&SavedCalibration>) -> Result<usize> {
+    let configured = crate::calibration::setting(calibration, "K3_GEMV_THREADS")?;
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     resolve_expert_cpu_threads(configured.as_deref(), available, cfg!(target_os = "linux"))
 }
@@ -5969,6 +5981,54 @@ fn configured_cuda_expert_tier(calibration: Option<&SavedCalibration>) -> Result
 
 /// Opt-in while it is measured: the learned host-RAM tier on the CUDA path,
 /// whose spans upload in place of disk reads.
+/// Where a CUDA run computes its routed experts (`K3_CUDA_EXPERTS`): `gpu`
+/// uploads the missed ones over PCIe, `cpu` computes them on the CPU expert
+/// pool from host memory while the spine stays on the GPU. Most misses are
+/// already in host RAM, so the CPU skips a copy and an upload; on a 24-CPU
+/// host with 16 pool threads that was 13 % faster per token. Only an
+/// automatic backend follows it: an explicit `--expert-backend` wins.
+fn calibrated_cuda_experts(
+    resolved: ResolvedExpertBackend,
+    request: ExpertBackendRequest,
+    calibration: Option<&SavedCalibration>,
+) -> Result<ResolvedExpertBackend> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERTS")?;
+    resolve_cuda_experts(configured.as_deref(), resolved, request)
+}
+
+fn resolve_cuda_experts(
+    configured: Option<&str>,
+    resolved: ResolvedExpertBackend,
+    request: ExpertBackendRequest,
+) -> Result<ResolvedExpertBackend> {
+    match configured.map(str::trim) {
+        None | Some("gpu") => Ok(resolved),
+        Some("cpu")
+            if request == ExpertBackendRequest::Auto
+                && resolved == ResolvedExpertBackend::CudaAuto =>
+        {
+            Ok(ResolvedExpertBackend::Cpu)
+        }
+        Some("cpu") => Ok(resolved),
+        Some(_) => Err(DeltafinError::new("K3_CUDA_EXPERTS must be gpu or cpu")),
+    }
+}
+
+/// CPU and Metal experts read the next layer's likely experts ahead through
+/// the PILOT admission, which needs a CPU or MPS provider session, so CPU
+/// experts beside a CUDA spine go without it. CUDA experts have their own
+/// opt-in reader.
+fn expert_prefetch_expected(
+    backend: ResolvedExpertBackend,
+    device: Device,
+    cuda_expert_prefetch: bool,
+    lazy_missing_files: usize,
+) -> bool {
+    let pilot_reader = matches!(backend, ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal)
+        && !matches!(device, Device::Cuda(_));
+    lazy_missing_files == 0 && (pilot_reader || cuda_expert_prefetch)
+}
+
 fn configured_cuda_expert_prefetch(calibration: Option<&SavedCalibration>) -> Result<bool> {
     let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERT_PREFETCH")?;
     match configured.as_deref().map(str::trim) {
@@ -7909,6 +7969,9 @@ fn print_run_stats(
     if let Some(emulator) = crate::storage_emulation::DeviceEmulator::global() {
         emulator.print_report();
     }
+    if let Some(load) = &counters.load {
+        load.print_summary();
+    }
     if counters.target_profile.chunks != 0 {
         let totals = counters.target_profile.layer_totals();
         eprintln!(
@@ -8954,6 +9017,28 @@ mod tests {
         assert!(resolve_cuda_tier_pin_bytes(Some("-1")).is_err());
         assert!(resolve_cuda_tier_pin_bytes(Some("nan")).is_err());
         assert!(resolve_cuda_tier_pin_bytes(Some("lots")).is_err());
+    }
+
+    #[test]
+    fn cpu_experts_beside_cuda_follow_only_an_automatic_backend() {
+        use ResolvedExpertBackend::{Cpu, Cuda, CudaAuto};
+        let auto = ExpertBackendRequest::Auto;
+        assert_eq!(resolve_cuda_experts(None, CudaAuto, auto).unwrap(), CudaAuto);
+        assert_eq!(resolve_cuda_experts(Some("gpu"), CudaAuto, auto).unwrap(), CudaAuto);
+        assert_eq!(resolve_cuda_experts(Some(" cpu"), CudaAuto, auto).unwrap(), Cpu);
+        let explicit = ExpertBackendRequest::Cuda;
+        assert_eq!(resolve_cuda_experts(Some("cpu"), Cuda, explicit).unwrap(), Cuda);
+        assert!(resolve_cuda_experts(Some("on"), CudaAuto, auto).is_err());
+    }
+
+    #[test]
+    fn cpu_experts_beside_cuda_read_ahead_only_through_the_cuda_reader() {
+        use ResolvedExpertBackend::{Cpu, CudaAuto};
+        assert!(expert_prefetch_expected(Cpu, Device::Cpu, false, 0));
+        assert!(!expert_prefetch_expected(Cpu, Device::Cuda(0), false, 0));
+        assert!(!expert_prefetch_expected(CudaAuto, Device::Cuda(0), false, 0));
+        assert!(expert_prefetch_expected(CudaAuto, Device::Cuda(0), true, 0));
+        assert!(!expert_prefetch_expected(Cpu, Device::Cpu, false, 1));
     }
 
     #[test]

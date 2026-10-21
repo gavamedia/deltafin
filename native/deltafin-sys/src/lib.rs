@@ -23,6 +23,7 @@ pub mod fs;
 #[cfg(windows)]
 pub mod https;
 pub mod limits;
+pub mod load;
 #[cfg(windows)]
 pub mod memory;
 pub mod path;

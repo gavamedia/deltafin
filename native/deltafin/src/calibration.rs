@@ -39,6 +39,8 @@ const CALIBRATED_SETTINGS: &[&str] = &[
     "K3_EXPERT_READ_THREADS",
     "K3_CUDA_SPINE_STAGE",
     "K3_CUDA_EXPERT_PREFETCH",
+    "K3_CUDA_EXPERTS",
+    "K3_GEMV_THREADS",
 ];
 
 /// What a calibration is valid for: platform, accelerator kind, card memory,
@@ -217,7 +219,23 @@ fn knobs() -> Vec<Knob> {
             ("K3_CUDA_EXPERT_TIER_PIN_GB", pin_gb),
         ],
     };
+    let experts = |label, place, threads| Candidate {
+        label,
+        environment: vec![("K3_CUDA_EXPERTS", place), ("K3_GEMV_THREADS", threads)],
+    };
     let mut knobs = vec![Knob {
+        name: "cuda-experts",
+        description: "computing routed experts on the GPU or on the CPU pool, and its thread count",
+        // The CPU pool rounds differently from the GPU kernels; the
+        // completion check below rejects any candidate that changes output.
+        candidates: vec![
+            experts("gpu", "gpu", "4"),
+            experts("cpu-8", "cpu", "8"),
+            experts("cpu-16", "cpu", "16"),
+            experts("cpu-24", "cpu", "24"),
+        ],
+    }];
+    knobs.push(Knob {
         name: "cuda-tier",
         description: "the host-RAM expert tier on CUDA and its page-locked share",
         candidates: vec![
@@ -235,7 +253,7 @@ fn knobs() -> Vec<Knob> {
             tier("on-16gb", "16"),
             tier("on-32gb", "32"),
         ],
-    }];
+    });
     // Reads move bytes only, so the thread count cannot change output; the
     // automatic count depends on the host and the drives, hence `auto`.
     let threads = |knob: &'static str,
@@ -326,6 +344,8 @@ struct ChildRun {
     s_per_token: f64,
     completion: Vec<u64>,
     host_key: Option<String>,
+    /// The run's last `--stats` load summary, without its tag.
+    load: Option<String>,
 }
 
 pub fn run(options: &CalibrateOptions) -> Result<()> {
@@ -386,12 +406,25 @@ pub fn run(options: &CalibrateOptions) -> Result<()> {
                         match &reference {
                             None => reference = Some(child.completion.clone()),
                             Some(expected) if *expected != child.completion => {
-                                return Err(DeltafinError::new(format!(
-                                    "{} = {} changed the completion; a calibrated setting must never change output (logs: {})",
-                                    knob.name,
-                                    candidate.label,
+                                let error = format!(
+                                    "changed the completion; a calibrated setting must never change output (logs: {})",
                                     run_dir.display()
-                                )));
+                                );
+                                if candidate.label == knob.candidates[0].label {
+                                    return Err(DeltafinError::new(format!(
+                                        "the default of {} {error}",
+                                        knob.name
+                                    )));
+                                }
+                                println!(
+                                    "  round {}/{} {:<10} {error}",
+                                    round + 1,
+                                    options.rounds,
+                                    candidate.label
+                                );
+                                measured.remove(candidate.label);
+                                failed.insert(candidate.label, error);
+                                continue;
                             }
                             Some(_) => {}
                         }
@@ -406,6 +439,9 @@ pub fn run(options: &CalibrateOptions) -> Result<()> {
                             child.s_per_token,
                             started.elapsed().as_secs_f64(),
                         );
+                        if let Some(load) = &child.load {
+                            println!("      {load}");
+                        }
                         measured.entry(candidate.label).or_default().push(child.s_per_token);
                     }
                     Err(error) => {
@@ -651,7 +687,16 @@ fn run_child(
         s_per_token,
         completion,
         host_key,
+        load: last_load_line(&stderr_path),
     })
+}
+
+fn last_load_line(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    text.lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("[load] "))
+        .map(str::to_owned)
 }
 
 /// The run's own reason for failing: its last `deltafin:` line.
@@ -679,6 +724,16 @@ mod tests {
     }
 
     #[test]
+    fn the_help_names_every_knob() {
+        let line = crate::cli::HELP
+            .lines()
+            .find(|line| line.trim_start().starts_with("--knob NAME"))
+            .unwrap();
+        let listed = line.split("known: ").nth(1).unwrap().trim_end_matches(')');
+        assert_eq!(listed.split(", ").collect::<Vec<_>>(), known_knobs());
+    }
+
+    #[test]
     fn rounds_alternate_direction() {
         let knob = &knobs()[0];
         let forward = rotation(&knob.candidates, 0)
@@ -689,7 +744,7 @@ mod tests {
             .iter()
             .map(|candidate| candidate.label)
             .collect::<Vec<_>>();
-        assert_eq!(forward.first(), Some(&"off"));
+        assert_eq!(forward.first(), Some(&knob.candidates[0].label));
         assert_eq!(backward, forward.iter().rev().copied().collect::<Vec<_>>());
     }
 

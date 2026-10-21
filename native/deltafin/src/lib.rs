@@ -70,6 +70,8 @@ pub mod inventory;
 #[cfg(feature = "runtime")]
 mod io_priority;
 #[cfg(feature = "runtime")]
+mod load_monitor;
+#[cfg(feature = "runtime")]
 pub mod k3_source;
 #[cfg(feature = "runtime")]
 pub mod legacy_npz;

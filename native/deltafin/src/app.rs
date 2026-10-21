@@ -1255,7 +1255,24 @@ fn pass_fail(passed: bool) -> &'static str {
 }
 
 /// Run the production command-line application from this process's arguments.
+/// LibTorch's Intel OpenMP keeps its workers spinning for 200 ms after each
+/// parallel region. The runtime hands them work only in short bursts between
+/// reads and uploads, so they spun almost all the time: on a 24-CPU host they
+/// held about 13 cores busy doing nothing, which the expert readers and the
+/// CPU expert pool then lacked. Zero makes them sleep at once. An explicit
+/// `KMP_BLOCKTIME` wins.
+const OPENMP_BLOCKTIME_ENV: &str = "KMP_BLOCKTIME";
+
+fn quiet_idle_openmp_workers() {
+    if std::env::var_os(OPENMP_BLOCKTIME_ENV).is_none() {
+        // SAFETY: called first thing in `main`, before this process starts
+        // any thread or loads the provider that reads the variable.
+        unsafe { std::env::set_var(OPENMP_BLOCKTIME_ENV, "0") };
+    }
+}
+
 pub fn run_from_env() -> ExitCode {
+    quiet_idle_openmp_workers();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
