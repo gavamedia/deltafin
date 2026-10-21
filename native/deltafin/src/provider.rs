@@ -1972,6 +1972,12 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn deltafin_provider_release_resident_spine_tail_v1(
+        request: *const ResourceRequestV1,
+        released_bytes: *mut u64,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
     fn deltafin_provider_target_pilot_enable_v1(
         request: *const ResourceRequestV1,
         report: *mut TargetPilotEnableReportV1,
@@ -3642,6 +3648,29 @@ impl NativeProviderSession {
             pinned_bytes_per_second: measured(report.pinned_bytes_per_second),
             pageable_bytes_per_second: measured(report.pageable_bytes_per_second),
         })
+    }
+
+    /// Release the resident spine prefix down to `keep` layers and return the
+    /// bytes it held. The released layers stream through the transient slot
+    /// afterwards; the caller's pipeline must forget them too.
+    pub fn release_resident_spine_tail(&self, keep: u32) -> Result<u64> {
+        let request = ResourceRequestV1::new(self.inner.handle, u64::from(keep));
+        let mut released = 0_u64;
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: request is borrowed only for this call; released/error are
+        // writable for their declared sizes, and the ABI retains no address.
+        let status = unsafe {
+            deltafin_provider_release_resident_spine_tail_v1(
+                &request,
+                &mut released,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(ffi_error("native provider resident spine release", &error));
+        }
+        Ok(released)
     }
 
     /// Query live provider memory. `trim_unused` is an exceptional pressure

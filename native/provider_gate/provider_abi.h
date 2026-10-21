@@ -1725,6 +1725,14 @@ int32_t deltafin_provider_memory_snapshot_v1(
     char* error,
     size_t error_capacity);
 
+/* Release the resident spine prefix down to `request->resource` layers.
+ * Released layers stream through the transient slot afterwards. */
+int32_t deltafin_provider_release_resident_spine_tail_v1(
+    const DeltafinProviderResourceRequestV1* request,
+    uint64_t* released_bytes,
+    char* error,
+    size_t error_capacity);
+
 int32_t deltafin_provider_target_pilot_enable_v1(
     const DeltafinProviderResourceRequestV1* request,
     DeltafinProviderTargetPilotEnableReportV1* report,

@@ -2673,7 +2673,7 @@ impl NativeTargetEngine {
         })
     }
 
-    fn admit_context_chunk(&self, needed_tokens: u64) -> Result<u64> {
+    fn admit_context_chunk(&mut self, needed_tokens: u64) -> Result<u64> {
         self.admit_context_growth(needed_tokens, true)
     }
 
@@ -2682,7 +2682,7 @@ impl NativeTargetEngine {
     /// sleeps, or waits — for opportunistic envelope pre-admission, where a
     /// refusal is an ordinary fallback to incremental growth rather than a
     /// failure worth stalling a request over.
-    fn admit_context_growth(&self, needed_tokens: u64, patient: bool) -> Result<u64> {
+    fn admit_context_growth(&mut self, needed_tokens: u64, patient: bool) -> Result<u64> {
         if needed_tokens <= self.committed_context_tokens
             || self.committed_context_tokens > self.mla_capacity_tokens
             || needed_tokens > self.context_growth.admitted_expanded_context_tokens
@@ -2701,6 +2701,14 @@ impl NativeTargetEngine {
         let first =
             admit_live_context_growth(probe_host_memory(), provider_memory(before), admission);
         let Err(mut last_error) = first else {
+            eprintln!(
+                "[native] context growth {}->{} tokens admitted: provider active={}, reserved={}, free={}",
+                admission.committed_capacity_tokens,
+                admission.next_capacity_tokens,
+                optional_mib(before.active_bytes),
+                optional_mib(before.reserved_bytes),
+                optional_mib(before.available_bytes),
+            );
             return Ok(admission.next_capacity_tokens);
         };
         // Before treating this as someone else's memory pressure, shed our
@@ -2738,6 +2746,37 @@ impl NativeTargetEngine {
         if !patient {
             return Err(last_error);
         }
+        // The resident spine prefix is a startup speed choice that spends the
+        // card's memory before any context exists; exact context growth
+        // outranks it. On a discrete device release the prefix tail one layer
+        // at a time until the growth fits. A released layer streams like any
+        // other transient layer from then on.
+        if matches!(self.device, Device::Cuda(_)) {
+            while self.spine_pipeline.resident_prefix_layers() > 0 {
+                let keep = self.spine_pipeline.resident_prefix_layers() - 1;
+                let released = self
+                    .spine_pipeline
+                    .release_resident_tail(&self.provider, keep)?;
+                self.residency.resident_layers = keep as usize;
+                self.residency.resident_provider_bytes =
+                    self.residency.resident_provider_bytes.saturating_sub(released);
+                let after = self.provider.memory_snapshot(true)?;
+                let admitted =
+                    admit_live_context_growth(probe_host_memory(), provider_memory(after), admission);
+                eprintln!(
+                    "[native] released resident spine layer {keep} ({:.2} MiB) for exact context growth {}->{} tokens; {} resident layer(s) remain{}",
+                    released as f64 / (1_u64 << 20) as f64,
+                    admission.committed_capacity_tokens,
+                    admission.next_capacity_tokens,
+                    keep,
+                    if admitted.is_ok() { "" } else { ", still short" },
+                );
+                match admitted {
+                    Ok(()) => return Ok(admission.next_capacity_tokens),
+                    Err(still_refused) => last_error = still_refused,
+                }
+            }
+        }
         // Live pressure at a growth boundary is often another process's
         // transient spike, not this process's fault. Shed what is optional
         // (unused accelerator cache), then wait bounded intervals for the
@@ -2759,7 +2798,7 @@ impl NativeTargetEngine {
         let pressure_retries =
             u32::try_from((patience_seconds / PRESSURE_RETRY_DELAY.as_secs()).max(1))
                 .unwrap_or(u32::MAX);
-        let mut last_reserved: Option<(Option<u64>, Option<u64>)> = None;
+        let mut last_reserved: Option<(Option<u64>, Option<u64>, Option<u64>)> = None;
         for attempt in 1..=pressure_retries {
             let trim = self.device != Device::Cpu;
             let before_retry = self.provider.memory_snapshot(false)?;
@@ -2777,7 +2816,7 @@ impl NativeTargetEngine {
             } else {
                 probe_host_memory()
             };
-            last_reserved = Some((before_retry.reserved_bytes, after.reserved_bytes));
+            last_reserved = Some((before_retry.reserved_bytes, after.reserved_bytes, after.active_bytes));
             match admit_live_context_growth(host, provider_memory(after), admission) {
                 Ok(()) => {
                     if attempt > 1 {
@@ -2811,11 +2850,13 @@ impl NativeTargetEngine {
                 }
             }
         }
-        let (reserved_before, reserved_after) = last_reserved.unwrap_or((None, None));
+        let (reserved_before, reserved_after, active_after) =
+            last_reserved.unwrap_or((None, None, None));
         Err(DeltafinError::new(format!(
-            "{last_error}; admission still failed after releasing unused accelerator cache (reserved before={}, after={}) and waiting {}s for live memory pressure to clear",
+            "{last_error}; admission still failed after releasing unused accelerator cache (reserved before={}, after={}, active after={}) and waiting {}s for live memory pressure to clear",
             optional_mib(reserved_before),
             optional_mib(reserved_after),
+            optional_mib(active_after),
             u64::from(pressure_retries - 1) * PRESSURE_RETRY_DELAY.as_secs(),
         )))
     }

@@ -4056,6 +4056,49 @@ extern "C" int32_t deltafin_provider_memory_snapshot_v1(
   });
 }
 
+extern "C" int32_t deltafin_provider_release_resident_spine_tail_v1(
+    const DeltafinProviderResourceRequestV1* request,
+    std::uint64_t* released_bytes, char* error, const size_t error_capacity) {
+  return ffi_guard(error, error_capacity, [&] {
+    require_resource_request(request,
+                             "provider resident spine release request");
+    if (released_bytes == nullptr) {
+      throw std::invalid_argument(
+          "provider resident spine release report is null");
+    }
+    const auto session = find_session(request->session);
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->require_open();
+    if (request->resource >= session->resident_spine_prefix_layers) {
+      throw std::invalid_argument(
+          "provider resident spine release must shorten the prefix");
+    }
+    // Context growth outranks retained layers: drop the prefix tail so a
+    // discrete device can stage a larger MLA generation. Any in-flight user
+    // holds its tensors by reference, so the storage is returned once the
+    // last one ends. A released layer streams through the transient slot.
+    const auto keep = static_cast<std::uint32_t>(request->resource);
+    std::uint64_t released = 0;
+    for (auto layer = session->resident_spine_prefix_layers; layer > keep;
+         --layer) {
+      auto& slot = session->resident_spine_layers[layer - 1];
+      if (slot == nullptr) {
+        throw std::logic_error("provider resident spine prefix has a gap");
+      }
+      released = checked_spine_sum(
+          released, slot->binding_stats.resident_storage_bytes,
+          "released resident spine bytes");
+      slot.reset();
+    }
+    session->resident_spine_prefix_layers = keep;
+    session->resident_spine_storage_bytes =
+        released > session->resident_spine_storage_bytes
+            ? 0
+            : session->resident_spine_storage_bytes - released;
+    *released_bytes = released;
+  });
+}
+
 extern "C" int32_t deltafin_provider_target_pilot_enable_v1(
     const DeltafinProviderResourceRequestV1* request,
     DeltafinProviderTargetPilotEnableReportV1* report, char* error,

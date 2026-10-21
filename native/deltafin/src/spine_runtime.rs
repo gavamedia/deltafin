@@ -212,6 +212,34 @@ impl SpinePipeline {
         self.resident_storage_bytes
     }
 
+    /// Shorten the resident prefix to `keep` layers, in the provider and here,
+    /// and return the provider bytes released. Later passes stream the
+    /// released layers like any other transient layer.
+    pub fn release_resident_tail(
+        &mut self,
+        provider: &NativeProviderSession,
+        keep: u32,
+    ) -> Result<u64> {
+        self.require_healthy()?;
+        if keep >= self.resident_prefix_layers() {
+            return Ok(0);
+        }
+        if self.provider_identity != Some(provider.identity()) {
+            return Err(DeltafinError::new(
+                "spine pipeline cannot release retained layers of a different provider session",
+            ));
+        }
+        let released = provider.release_resident_spine_tail(keep)?;
+        let dropped = self
+            .resident
+            .drain(keep as usize..)
+            .map(|resident| resident.binding.resident_storage_bytes)
+            .sum::<u64>();
+        self.resident_storage_bytes = self.resident_storage_bytes.saturating_sub(dropped);
+        self.resident_prefix_target = keep;
+        Ok(released)
+    }
+
     fn retained(&self, layer: u32) -> Option<ResidentBinding> {
         self.resident
             .get(layer as usize)
@@ -882,6 +910,45 @@ mod tests {
                 .unwrap()
                 .values,
             &[5.0, 6.0]
+        );
+    }
+
+    #[test]
+    fn a_released_prefix_tail_streams_on_the_next_pass() {
+        let (_first_source, first) = tiny_plan(0, [0x80, 0x3f, 0x00, 0x40]);
+        let (_second_source, second) = tiny_plan(1, [0x40, 0x40, 0x80, 0x40]);
+        let provider = NativeProviderSession::target(crate::platform::Device::Cpu).unwrap();
+        let mut pipeline = SpinePipeline::with_resident_prefix(2, 2, 2).unwrap();
+        pipeline.prime(&first).unwrap();
+        pipeline.bind_current(&provider, &first, Some(&second)).unwrap();
+        pipeline.bind_current(&provider, &second, None).unwrap();
+        assert_eq!(pipeline.resident_storage_bytes(), 16);
+
+        assert_eq!(pipeline.release_resident_tail(&provider, 1).unwrap(), 8);
+        assert_eq!(pipeline.resident_prefix_target(), 1);
+        assert_eq!(pipeline.resident_prefix_layers(), 1);
+        assert_eq!(pipeline.resident_storage_bytes(), 8);
+        // Releasing nothing is a no-op.
+        assert_eq!(pipeline.release_resident_tail(&provider, 1).unwrap(), 0);
+
+        pipeline.prime(&first).unwrap();
+        let first_reused = pipeline
+            .bind_current(&provider, &first, Some(&second))
+            .unwrap();
+        assert!(first_reused.reused_resident);
+        assert!(first_reused.next_prefetch_started);
+        let second_streamed = pipeline.bind_current(&provider, &second, None).unwrap();
+        assert!(!second_streamed.reused_resident);
+        assert_eq!(
+            second_streamed.binding.retention,
+            SpineLayerRetention::Transient
+        );
+        assert_eq!(
+            &*provider
+                .read_spine_tensor_f32(1, second_streamed.generation, 1, SpineComponent::Data, 2)
+                .unwrap()
+                .values,
+            &[3.0, 4.0]
         );
     }
 
