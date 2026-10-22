@@ -264,10 +264,16 @@ fn summary(intervals: &[Interval], phase: &str, gpu_index: Option<u32>) -> Optio
         });
         let average = mean(&h2d);
         let burst = quantile(h2d, 0.9).unwrap_or(average);
+        // The driver drops an idle link to a lower generation to save power,
+        // so the fastest link state seen is its real ceiling; the last one
+        // may be a power-saving moment.
+        let link_capacity = |&(generation, width): &(u32, u32)| {
+            pcie_link_bytes_per_second(generation, width).unwrap_or(0.0)
+        };
         let link = intervals
             .iter()
-            .rev()
-            .find_map(|i| Some((i.gpu?.pcie_generation?, i.gpu?.pcie_width?)))
+            .filter_map(|i| Some((i.gpu?.pcie_generation?, i.gpu?.pcie_width?)))
+            .max_by(|a, b| link_capacity(a).total_cmp(&link_capacity(b)))
             .map_or(
                 String::new(),
                 |(generation, width)| match pcie_link_bytes_per_second(generation, width) {
@@ -364,6 +370,18 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("reads median 9.00 GB/s, of them 1.00 GB/s from the model drive, 10% busy (89% from the file cache)"), "{line}");
+    }
+
+    #[test]
+    fn the_link_share_is_of_the_fastest_link_state_seen() {
+        let mut idle = interval(0, 0.0, 1.0, 1.0, 0.1);
+        if let Some(gpu) = idle.gpu.as_mut() {
+            gpu.pcie_generation = Some(1);
+        }
+        // The power-saving state comes last; the gen4 ceiling still counts.
+        let intervals = [interval(50, 16.0, 6.0, 8.0, 1.0), idle];
+        let line = summary(&intervals, "decode", None).unwrap();
+        assert!(line.contains("on a gen4 x16 link (25% of its 32 GB/s)"), "{line}");
     }
 
     #[test]
