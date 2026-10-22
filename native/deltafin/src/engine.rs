@@ -1247,7 +1247,10 @@ impl NativeTargetEngine {
             inventory.cuda_moe_compiled,
         )?;
         let speculative_max_drafts = configured_speculative_max_drafts()?;
-        let complete_expert_union = configured_complete_expert_union()?;
+        // The provider stages complete verifier unions only in a CPU or MPS
+        // session, so CPU experts beside a CUDA spine verify tile by tile.
+        let complete_expert_union =
+            configured_complete_expert_union()? && !matches!(device, Device::Cuda(_));
         let cuda_expert_cache_ceiling = configured_cuda_expert_cache_ceiling()?;
 
         // Resolve the root once. All subordinate paths derive from this stable
@@ -3687,6 +3690,7 @@ impl NativeTargetEngine {
             )?;
             let mut counters = NativeRunCounters {
                 storage_at_start: self.storage_bytes(),
+                pin_hits_at_start: self.expert_pin_tier.as_ref().map_or(0, ExpertPinTier::hits),
                 load: stats
                     .then(|| {
                         let ordinal = match self.device {
@@ -3712,6 +3716,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
                 }
                 self.finish_output(output)?;
@@ -3735,6 +3740,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
                 }
                 self.finish_output(output)?;
@@ -3780,6 +3786,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
                     }
                     self.finish_output(output)?;
@@ -3866,6 +3873,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
             }
 
@@ -4277,6 +4285,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
                 }
             }
@@ -5700,6 +5709,8 @@ struct NativeRunCounters {
     /// Reader byte counts when this run started; `--stats` reports the
     /// difference, so a long-lived server reports per request.
     storage_at_start: StorageBytes,
+    /// The pin tier's hit counter when this run started.
+    pin_hits_at_start: u64,
     /// `--stats` hardware sampling for this run.
     load: Option<crate::load_monitor::LoadMonitor>,
     target_chunks: u64,
@@ -7909,6 +7920,7 @@ fn print_run_stats(
     started: Instant,
     homes: Option<&StorageHomes>,
     storage: StorageBytes,
+    pin_tier: Option<&ExpertPinTier>,
 ) {
     let elapsed = started.elapsed().as_secs_f64();
     let tokens_per_second = if elapsed > 0.0 {
@@ -7968,6 +7980,20 @@ fn print_run_stats(
     }
     if let Some(emulator) = crate::storage_emulation::DeviceEmulator::global() {
         emulator.print_report();
+    }
+    if let Some(tier) = pin_tier {
+        let hits = tier.hits().saturating_sub(counters.pin_hits_at_start);
+        eprintln!(
+            "[stats] expert pin tier: {} of {} candidates resident ({:.1} GiB), {hits} hits this run ({:.1} per token)",
+            tier.resident_experts(),
+            tier.candidate_count(),
+            tier.resident_bytes() as f64 / (1_u64 << 30) as f64,
+            if counters.generated_tokens == 0 {
+                0.0
+            } else {
+                hits as f64 / counters.generated_tokens as f64
+            },
+        );
     }
     if let Some(load) = &counters.load {
         load.print_summary();
