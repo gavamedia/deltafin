@@ -8,9 +8,12 @@
 //! throughout upload and the later layer computation owned by the engine.
 
 use crate::error::{DeltafinError, Result};
-use crate::program::LayerSpinePlan;
-use crate::provider::{BoundSpineLayerReport, NativeProviderSession, SpineLayerRetention};
-use std::thread::JoinHandle;
+use crate::program::{LayerSpinePlan, SpineTensorDescriptorV1};
+use crate::provider::{
+    BoundSpineLayerReport, NativeProviderSession, SessionInner, SpineLayerRetention,
+};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use crate::spine_source_use::{ReclaimAdmission, SpineSourceUseController};
 use crate::storage::{
     LayerBuffers, ReadPriority, ReadStats, ReadTicket, Reader, UnifiedBufferHooks,
@@ -50,9 +53,59 @@ struct PendingRead {
 
 enum PendingSource {
     Ticket(ReadTicket),
-    /// A thread that waits for the read and then stages the layer on the
+    /// The stager waits for the read and then stages the layer on the
     /// provider, so its upload overlaps the current layer's compute.
-    Staging(JoinHandle<StagedRead>),
+    Staging(Receiver<StagedRead>),
+}
+
+/// One layer for the stager to read and upload.
+struct StageJob {
+    session: Arc<SessionInner>,
+    ticket: ReadTicket,
+    layer: u32,
+    generation: u64,
+    descriptors: Vec<SpineTensorDescriptorV1>,
+    done: SyncSender<StagedRead>,
+}
+
+/// The one thread that stages every transient layer for a pipeline.
+///
+/// It must outlive the run: LibTorch's OpenMP gives each new native thread
+/// that reaches it a worker team of its own and keeps that team after the
+/// thread exits. A thread per layer left about 23 idle threads behind each,
+/// 77,000 after 40 tokens, and decode slowed from 9 to 33 s/token.
+struct SpineStager {
+    /// Dropping it closes the queue; the worker then ends after the job in
+    /// hand, unjoined like the per-layer threads before it.
+    jobs: Sender<StageJob>,
+}
+
+impl SpineStager {
+    fn start() -> Result<Self> {
+        let (jobs, queue) = std::sync::mpsc::channel::<StageJob>();
+        std::thread::Builder::new()
+            .name("deltafin-spine-stage".into())
+            .spawn(move || {
+                for job in queue {
+                    let read = job.ticket.wait();
+                    let stage_error = read.as_ref().ok().and_then(|(buffers, _)| {
+                        job.session
+                            .stage_spine_layer(job.layer, job.generation, &job.descriptors, buffers)
+                            .err()
+                    });
+                    // The pipeline may have given up on this layer already.
+                    let _ = job.done.send(StagedRead { read, stage_error });
+                }
+            })
+            .map_err(|error| DeltafinError::new(format!("start the spine stager: {error}")))?;
+        Ok(Self { jobs })
+    }
+
+    fn submit(&self, job: StageJob) -> Result<()> {
+        self.jobs
+            .send(job)
+            .map_err(|_| DeltafinError::new("the spine stager has stopped"))
+    }
 }
 
 struct StagedRead {
@@ -67,9 +120,9 @@ impl PendingRead {
             PendingSource::Ticket(ticket) => {
                 ticket.wait().map(|(buffers, read)| (buffers, read, None))
             }
-            PendingSource::Staging(handle) => {
-                let staged = handle
-                    .join()
+            PendingSource::Staging(done) => {
+                let staged = done
+                    .recv()
                     .map_err(|_| DeltafinError::new("the spine stager thread panicked"))?;
                 staged
                     .read
@@ -107,6 +160,8 @@ pub struct SpinePipeline {
     poisoned: bool,
     /// Stage each transient layer's upload as soon as its read lands (CUDA).
     staging: bool,
+    /// Started with the first staged layer.
+    stager: Option<SpineStager>,
 }
 
 impl SpinePipeline {
@@ -159,6 +214,7 @@ impl SpinePipeline {
             source_uses: SpineSourceUseController::default(),
             poisoned: false,
             staging: false,
+            stager: None,
         })
     }
 
@@ -250,7 +306,7 @@ impl SpinePipeline {
     /// Submit the next layer's read. `generation` is the one its bind will
     /// take, which a staged upload must carry.
     fn next_pending(
-        &self,
+        &mut self,
         provider: &NativeProviderSession,
         next: Option<&LayerSpinePlan>,
         generation: u64,
@@ -267,23 +323,24 @@ impl SpinePipeline {
                 source: PendingSource::Ticket(ticket),
             }));
         }
-        let session = provider.lease();
-        let descriptors = plan.descriptors().to_vec();
-        let handle = std::thread::Builder::new()
-            .name(format!("deltafin-spine-stage-{layer}"))
-            .spawn(move || {
-                let read = ticket.wait();
-                let stage_error = read.as_ref().ok().and_then(|(buffers, _)| {
-                    session
-                        .stage_spine_layer(layer, generation, &descriptors, buffers)
-                        .err()
-                });
-                StagedRead { read, stage_error }
-            })
-            .map_err(|error| DeltafinError::new(format!("start the spine stager: {error}")))?;
+        if self.stager.is_none() {
+            self.stager = Some(SpineStager::start()?);
+        }
+        let (done, staged) = std::sync::mpsc::sync_channel(1);
+        self.stager
+            .as_ref()
+            .expect("the stager was started above")
+            .submit(StageJob {
+                session: provider.lease(),
+                ticket,
+                layer,
+                generation,
+                descriptors: plan.descriptors().to_vec(),
+                done,
+            })?;
         Ok(Some(PendingRead {
             layer,
-            source: PendingSource::Staging(handle),
+            source: PendingSource::Staging(staged),
         }))
     }
 
