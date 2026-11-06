@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::dspark_setup;
 use crate::error::{DeltafinError, Result};
 use crate::experts::{K3_EXPERT_RAW_FILES, K3_EXPERT_SOURCE_BYTES};
+use crate::k3_source::TargetSource;
 use crate::setup_k3;
 use crate::setup_qwen;
 use crate::sys::fs as sys_fs;
@@ -26,11 +27,13 @@ pub(crate) const DEFAULT_HEADROOM_BYTES: u64 = 100_000_000_000;
 pub(crate) const EXPERT_WEIGHT_BYTES: u64 =
     K3_EXPERT_RAW_FILES as u64 * K3_EXPERT_SOURCE_BYTES as u64;
 
-/// Exact full payload from the immutable authenticated K3 inventory. The
-/// inventory is re-derived and checked against this value once metadata is
-/// available, so a changed pin cannot silently alter the capacity contract.
-pub(crate) const FULL_WEIGHT_BYTES: u64 = 1_560_860_324_864;
-pub(crate) const RESIDENT_WEIGHT_BYTES: u64 = FULL_WEIGHT_BYTES - EXPERT_WEIGHT_BYTES;
+/// Exact full payload from the immutable authenticated inventory of `source`.
+/// The inventory is re-derived and checked against this value once metadata
+/// is available, so a changed pin cannot silently alter the capacity contract.
+/// K3 and K3.1 share the expert pool byte for byte; only the spine differs.
+pub(crate) const fn full_weight_bytes(source: &TargetSource) -> u64 {
+    source.resident_weight_bytes + EXPERT_WEIGHT_BYTES
+}
 
 /// Requested installation policy. `Auto` resolves to a concrete mode during
 /// the read-only capacity plan and is frozen for the subsequent transaction.
@@ -60,10 +63,10 @@ impl SetupMode {
         }
     }
 
-    const fn weight_bytes(self) -> u64 {
+    const fn weight_bytes(self, source: &TargetSource) -> u64 {
         match self {
-            Self::Full => FULL_WEIGHT_BYTES,
-            Self::Stream => RESIDENT_WEIGHT_BYTES,
+            Self::Full => full_weight_bytes(source),
+            Self::Stream => source.resident_weight_bytes,
             Self::Auto => 0,
         }
     }
@@ -75,6 +78,9 @@ pub(crate) struct SetupOptions {
     pub workers: usize,
     pub include_qwen: bool,
     pub mode: SetupMode,
+    /// Requested target checkpoint; `None` keeps the installed one, or K3 on
+    /// a root without metadata.
+    pub target: Option<&'static TargetSource>,
 }
 
 impl SetupOptions {
@@ -85,6 +91,25 @@ impl SetupOptions {
             workers: weight_fetch::DEFAULT_PARALLEL_TRANSFERS,
             include_qwen: false,
             mode: SetupMode::Full,
+            target: None,
+        }
+    }
+
+    /// The target this setup plans, installs, or audits.  An installed
+    /// target always wins; naming a different one is an error rather than an
+    /// implicit replacement of a multi-terabyte installation.
+    pub(crate) fn target(&self) -> Result<&'static TargetSource> {
+        match (setup_k3::installed_target_at(&self.root)?, self.target) {
+            (Some(installed), Some(requested)) if installed != requested => {
+                Err(DeltafinError::new(format!(
+                    "{} is installed at {}, not the requested {}; use a separate model root for another target",
+                    installed.label,
+                    self.root.display(),
+                    requested.label
+                )))
+            }
+            (Some(installed), _) => Ok(installed),
+            (None, requested) => Ok(setup_k3::default_target(requested)),
         }
     }
 
@@ -303,7 +328,7 @@ pub(crate) fn run(options: &SetupOptions, progress: &dyn ProgressSink) -> Result
     initial_plan.require_capacity()?;
     let selected_mode = initial_plan.mode;
 
-    setup_k3::install_at(&options.root)?;
+    setup_k3::install_at(&options.root, options.target()?)?;
     // The inventory is now pinned locally, so this second boundary replaces
     // the conservative fresh-install total with exact authenticated reuse.
     // Freeze the initially reported auto decision for this transaction.
@@ -323,7 +348,7 @@ pub(crate) fn run(options: &SetupOptions, progress: &dyn ProgressSink) -> Result
         selected_mode.weight_selection()?,
         options.limits()?,
     )?;
-    validate_weight_total(selected_mode, weight_plan.dry_run)?;
+    validate_weight_total(selected_mode, inventory.source(), weight_plan.dry_run)?;
     let weight_progress = weight_fetch::execute(&weight_plan, progress)?;
 
     let mut final_plan = plan_for_resolved_mode(options, selected_mode)?;
@@ -360,7 +385,7 @@ fn plan_for_resolved_mode(options: &SetupOptions, mode: SetupMode) -> Result<Set
 }
 
 fn inspect_common_requirements(options: &SetupOptions) -> Result<CommonRequirements> {
-    let metadata_total = setup_k3::exact_payload_bytes();
+    let metadata_total = setup_k3::exact_payload_bytes(options.target()?);
     let metadata_path = options.root.join("k3-meta");
     let metadata_bytes_missing = match sys_fs::lstat(&metadata_path) {
         Ok(_) => {
@@ -400,7 +425,8 @@ fn inspect_weight_requirements(
     options: &SetupOptions,
     mode: SetupMode,
 ) -> Result<WeightRequirements> {
-    let expected = mode.weight_bytes();
+    let source = options.target()?;
+    let expected = mode.weight_bytes(source);
     let metadata_path = options.root.join("k3-meta");
     match sys_fs::lstat(&metadata_path) {
         Ok(_) => {
@@ -411,7 +437,7 @@ fn inspect_weight_requirements(
                 mode.weight_selection()?,
                 options.limits()?,
             )?;
-            validate_weight_total(mode, weight_plan.dry_run)?;
+            validate_weight_total(mode, source, weight_plan.dry_run)?;
             let storage = weight_plan.storage_requirement()?;
             Ok(WeightRequirements {
                 work: weight_plan.dry_run,
@@ -539,16 +565,21 @@ fn calculate_plan(
     })
 }
 
-fn validate_weight_total(mode: SetupMode, work: WeightFetchDryRun) -> Result<()> {
+fn validate_weight_total(
+    mode: SetupMode,
+    source: &TargetSource,
+    work: WeightFetchDryRun,
+) -> Result<()> {
     let total = work
         .bytes_missing
         .checked_add(work.bytes_reused)
         .ok_or_else(|| DeltafinError::new("authenticated K3 weight total overflowed"))?;
-    let expected = mode.weight_bytes();
+    let expected = mode.weight_bytes(source);
     if total != expected {
         return Err(DeltafinError::new(format!(
-            "authenticated K3 inventory describes {total} canonical weight bytes; \
+            "authenticated {} inventory describes {total} canonical weight bytes; \
              expected the pinned {}-mode total {expected}",
+            source.label,
             mode.as_str(),
         )));
     }
@@ -602,6 +633,12 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::k3_source::{K3_SOURCE, K31_PRO_SOURCE};
+
+    /// The default (K3) target's pinned totals.
+    const FULL_WEIGHT_BYTES: u64 = full_weight_bytes(&K3_SOURCE);
+    const RESIDENT_WEIGHT_BYTES: u64 = K3_SOURCE.resident_weight_bytes;
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -662,7 +699,44 @@ mod tests {
             RESIDENT_WEIGHT_BYTES + EXPERT_WEIGHT_BYTES,
             FULL_WEIGHT_BYTES
         );
-        assert_eq!(setup_k3::exact_payload_bytes(), 111_389_904);
+        assert_eq!(FULL_WEIGHT_BYTES, 1_560_860_324_864);
+        assert_eq!(setup_k3::exact_payload_bytes(&K3_SOURCE), 111_389_904);
+    }
+
+    #[test]
+    fn k31_totals_add_only_the_indexer_spine() {
+        // 24 layers x (wq_b 4096x1536 + wk 128x7168 + weights_proj 32x7168
+        // + k_norm weight and bias 2x128) BF16 values.
+        let indexer = 24 * 2 * (4096 * 1536 + 128 * 7168 + 32 * 7168 + 2 * 128);
+        assert_eq!(
+            K31_PRO_SOURCE.resident_weight_bytes,
+            K3_SOURCE.resident_weight_bytes + indexer
+        );
+        assert_eq!(
+            full_weight_bytes(&K31_PRO_SOURCE),
+            1_560_860_324_864 + indexer
+        );
+        assert_eq!(setup_k3::exact_payload_bytes(&K31_PRO_SOURCE), 111_414_797);
+    }
+
+    #[test]
+    fn fresh_root_plans_the_requested_target() {
+        let root = TempRoot::new();
+        let mut options = SetupOptions::full(root.0.clone());
+        assert_eq!(options.target().unwrap(), &K3_SOURCE);
+        options.target = Some(&K31_PRO_SOURCE);
+        assert_eq!(options.target().unwrap(), &K31_PRO_SOURCE);
+        options.mode = SetupMode::Stream;
+        let plan = plan(&options).unwrap();
+        assert_eq!(
+            plan.metadata_bytes_missing,
+            K31_PRO_SOURCE.exact_payload_bytes()
+        );
+        assert_eq!(
+            plan.weight_work.bytes_missing,
+            K31_PRO_SOURCE.resident_weight_bytes
+        );
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
     }
 
     #[test]
@@ -727,7 +801,7 @@ mod tests {
         let root = TempRoot::new();
         let options = SetupOptions::full(root.0.clone());
         let plan = plan(&options).unwrap();
-        let expected_payload = setup_k3::exact_payload_bytes()
+        let expected_payload = setup_k3::exact_payload_bytes(&K3_SOURCE)
             + dspark_setup::exact_install_bytes().unwrap()
             + FULL_WEIGHT_BYTES;
         assert_eq!(plan.metadata_bytes_missing, 111_389_904);
@@ -752,7 +826,7 @@ mod tests {
         let mut options = SetupOptions::full(root.0.clone());
         options.mode = SetupMode::Stream;
         let plan = plan(&options).unwrap();
-        let expected_payload = setup_k3::exact_payload_bytes()
+        let expected_payload = setup_k3::exact_payload_bytes(&K3_SOURCE)
             + dspark_setup::exact_install_bytes().unwrap()
             + RESIDENT_WEIGHT_BYTES;
         assert_eq!(plan.mode, SetupMode::Stream);

@@ -13,9 +13,9 @@ Usage:\n\
   deltafin calibrate [OPTIONS]\n\
   deltafin doctor [--runtime-only | --model-root PATH]\n\
   deltafin upgrade\n\
-  deltafin setup [--dry-run | --check] [--full | --stream] [--include-qwen] [--workers N] [--model-root PATH]\n\
+  deltafin setup [--dry-run | --check] [--full | --stream] [--target k3|k3.1] [--include-qwen] [--workers N] [--model-root PATH]\n\
   deltafin setup-dspark [--check | --audit-only] [--destination PATH]\n\
-  deltafin setup-k3 (--meta-only | --check) [--model-root PATH]\n\
+  deltafin setup-k3 (--meta-only | --check) [--target k3|k3.1] [--model-root PATH]\n\
   deltafin setup-qwen [--check] [--model-root PATH]\n\
   deltafin fetch-weights [OPTIONS]\n\
   deltafin warm-expert-cache [OPTIONS]\n\
@@ -107,6 +107,7 @@ Setup options:\n\
                          With neither flag, choose full when disk allows, else stream\n\
   --dry-run              Plan exact downloads and peak disk use without network or writes\n\
   --check                Audit that the capacity-selected installation is complete\n\
+  --target k3|k3.1       Target checkpoint: Kimi K3 (default) or Kimi K3.1 Pro\n\
   --include-qwen         Also install/check the optional raw-completion Qwen assistants\n\
   --workers N            Parallel HTTPS transfers (default: 8, maximum: 16)\n\
   --model-root PATH      Install root (default: DELTAFIN_ROOT or current directory)\n\
@@ -114,6 +115,8 @@ Setup options:\n\
 Setup-k3 options:\n\
   --meta-only            Install only pinned inert K3 metadata and tensor inventory\n\
   --check                Verify installed K3 metadata without network access\n\
+  --target k3|k3.1       Target checkpoint: Kimi K3 (default) or Kimi K3.1 Pro;\n\
+                         with --check, also require that target to be installed\n\
   --model-root PATH      Install root (default: DELTAFIN_ROOT or current directory)\n\
 \n\
 Setup-qwen options:\n\
@@ -176,6 +179,8 @@ pub struct SetupArgs {
     pub include_qwen: bool,
     pub workers: usize,
     pub model_root: Option<PathBuf>,
+    /// `None` keeps the installed target (or K3 on a fresh root).
+    pub target: Option<&'static crate::k3_source::TargetSource>,
 }
 
 impl Default for SetupArgs {
@@ -187,6 +192,7 @@ impl Default for SetupArgs {
             include_qwen: false,
             workers: crate::weight_fetch::DEFAULT_PARALLEL_TRANSFERS,
             model_root: None,
+            target: None,
         }
     }
 }
@@ -196,6 +202,7 @@ pub struct SetupK3Args {
     pub meta_only: bool,
     pub check: bool,
     pub model_root: Option<PathBuf>,
+    pub target: Option<&'static crate::k3_source::TargetSource>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -977,6 +984,9 @@ fn parse_setup(values: &[String]) -> Result<SetupArgs> {
                 setup.mode = crate::one_shot_setup::SetupMode::Stream;
             }
             "--include-qwen" => setup.include_qwen = true,
+            "--target" => {
+                setup.target = Some(parse_target(take_value(values, &mut index, option)?)?);
+            }
             "--workers" => {
                 let raw = take_value(values, &mut index, option)?;
                 setup.workers = raw.parse::<usize>().map_err(|_| {
@@ -1400,6 +1410,7 @@ fn parse_setup_k3(values: &[String]) -> Result<SetupK3Args> {
         meta_only: false,
         check: false,
         model_root: None,
+        target: None,
     };
     let mut index = 0;
     while index < values.len() {
@@ -1407,6 +1418,9 @@ fn parse_setup_k3(values: &[String]) -> Result<SetupK3Args> {
         match option {
             "--meta-only" => setup.meta_only = true,
             "--check" => setup.check = true,
+            "--target" => {
+                setup.target = Some(parse_target(take_value(values, &mut index, option)?)?);
+            }
             "--model-root" => {
                 setup.model_root = Some(take_value(values, &mut index, option)?.into());
             }
@@ -1424,6 +1438,10 @@ fn parse_setup_k3(values: &[String]) -> Result<SetupK3Args> {
         ));
     }
     Ok(setup)
+}
+
+fn parse_target(value: impl AsRef<str>) -> Result<&'static crate::k3_source::TargetSource> {
+    crate::k3_source::TargetSource::for_cli_name(value.as_ref())
 }
 
 fn parse_setup_dspark(values: &[String]) -> Result<SetupDSparkArgs> {
@@ -2098,6 +2116,7 @@ mod tests {
                 include_qwen: true,
                 workers: 4,
                 model_root: Some(PathBuf::from("/model")),
+                target: None,
             })
         );
         assert!(parse(["deltafin", "setup", "--dry-run", "--check"]).is_err());
@@ -2129,6 +2148,7 @@ mod tests {
                 meta_only: true,
                 check: false,
                 model_root: Some(PathBuf::from("/model")),
+                target: None,
             })
         );
         assert_eq!(
@@ -2137,8 +2157,24 @@ mod tests {
                 meta_only: false,
                 check: true,
                 model_root: None,
+                target: None,
             })
         );
+        assert_eq!(
+            parse(["deltafin", "setup-k3", "--meta-only", "--target", "k3.1"]).unwrap(),
+            Command::SetupK3(SetupK3Args {
+                meta_only: true,
+                check: false,
+                model_root: None,
+                target: Some(&crate::k3_source::K31_PRO_SOURCE),
+            })
+        );
+        let Command::Setup(setup) = parse(["deltafin", "setup", "--target", "k3"]).unwrap() else {
+            panic!("setup did not parse");
+        };
+        assert_eq!(setup.target, Some(&crate::k3_source::K3_SOURCE));
+        assert!(parse(["deltafin", "setup-k3", "--meta-only", "--target", "k4"]).is_err());
+        assert!(parse(["deltafin", "setup-k3", "--meta-only", "--target"]).is_err());
         assert!(parse(["deltafin", "setup-k3"]).is_err());
         assert!(parse(["deltafin", "setup-k3", "--meta-only", "--check"]).is_err());
     }

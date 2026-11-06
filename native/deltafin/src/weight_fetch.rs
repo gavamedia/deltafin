@@ -322,7 +322,7 @@ pub fn plan(
     selection: WeightSelection,
     limits: FetchLimits,
 ) -> Result<WeightFetchPlan> {
-    let base_url = k3_source::base_url()?;
+    let base_url = inventory.source().base_url()?;
     plan_from_document(root, inventory.document(), selection, limits, base_url)
 }
 
@@ -338,7 +338,7 @@ pub fn plan_expert_layers(
     limits: FetchLimits,
 ) -> Result<WeightFetchPlan> {
     let layers = validate_expert_layers(layers)?;
-    let base_url = k3_source::base_url()?;
+    let base_url = inventory.source().base_url()?;
     plan_from_document_filtered(
         root,
         inventory.document(),
@@ -612,7 +612,7 @@ impl ExpertFetchCatalog {
         let document = inventory.document();
         let layouts = derive_all_experts(document)?;
         let shard_bytes = derive_shard_bytes(document)?;
-        Self::from_authenticated_parts(root, layouts, shard_bytes, limits, k3_source::base_url()?)
+        Self::from_authenticated_parts(root, layouts, shard_bytes, limits, inventory.source().base_url()?)
     }
 
     fn from_authenticated_parts(

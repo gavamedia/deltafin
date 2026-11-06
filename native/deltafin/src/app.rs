@@ -648,6 +648,7 @@ fn run_one_shot_setup(arguments: SetupArgs) -> Result<()> {
         workers: arguments.workers,
         include_qwen: arguments.include_qwen,
         mode: arguments.mode,
+        target: arguments.target,
     };
     if arguments.dry_run {
         let plan = crate::one_shot_setup::plan(&options)?;
@@ -955,6 +956,7 @@ fn audit_installed_payload(root: &Path) -> Result<InstalledPayloadAudit> {
         workers: crate::weight_fetch::DEFAULT_PARALLEL_TRANSFERS,
         include_qwen: false,
         mode: crate::one_shot_setup::SetupMode::Auto,
+        target: None,
     };
     let installation = crate::one_shot_setup::audit_installed(&options)?;
 

@@ -20,7 +20,6 @@ use crate::dspark_checkpoint::{
 use crate::dspark_runtime::{BackendFailure, BackendProposal, DraftBackend, ModelIdentity};
 use crate::embedding::{EmbeddingArena, EmbeddingTable};
 use crate::error::{DeltafinError, Result};
-use crate::inventory::PINNED_INVENTORY_SHA256;
 use crate::platform::Device;
 use crate::provider::{NativeProviderSession, ProviderTensor, SessionInner};
 use crate::sys::fs as sys_fs;
@@ -876,6 +875,7 @@ impl NativeDSparkBackend {
         session: &NativeProviderSession,
         checkpoint: &DSparkCheckpoint,
         model_root: &Path,
+        target_source: &crate::k3_source::TargetSource,
         device: Device,
     ) -> Result<Self> {
         let model = NativeDSpark::bind(session, checkpoint)?;
@@ -888,7 +888,7 @@ impl NativeDSparkBackend {
         let embedding = EmbeddingTable::open_k3(model_root)?;
         let embedding_arena = EmbeddingArena::new(QUERY_ROWS)?;
         let weights = digest_from_hex(OFFICIAL_WEIGHTS_SHA256)?;
-        let runtime_revision = hex_digest(&PINNED_INVENTORY_SHA256);
+        let runtime_revision = hex_digest(&target_source.inventory_sha256);
         let identity = ModelIdentity::new(
             "deltafin-native-dspark-v1",
             weights,

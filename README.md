@@ -91,6 +91,16 @@ Or, if you don't have enough disk space:
 
 `setup --stream` installs the resident model and fetches exact experts on-demand only, initially running far more slowly when routes have no local cache yet. As you build up your cache over time, this can be a way to save space, storing only the parts of the model you use, running entirely off cache on disk.
 
+#### Kimi K3.1 Pro (experimental, short context)
+
+Add `--target k3.1` to install [Kimi K3.1 Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) instead (pinned at `d9e99b0792a5e93b78ea9bea62a68167e36ddd9e`):
+
+```bash
+./target/release/deltafin setup --full --target k3.1
+```
+
+K3.1 keeps every K3 tensor's name and shape. Its 24 full-attention layers become *Gated DSA*: a sparse indexer picks the 2,048 highest-scoring earlier positions for each query. While a context holds at most 2,048 tokens, that selection is every position, so Deltafin's dense MLA computes K3.1 exactly. vLLM's K3.1 path also attends densely in that range. Deltafin does not implement the indexer yet, so a K3.1 context (prompt plus generated tokens) is limited to **2,048 tokens**, and longer requests are refused rather than approximated. One model root holds one target; use a separate `--model-root` to keep both. The bundled DSpark draft was trained on K3: it still never changes K3.1's output, but it may be accepted less often.
+
 #### Default DSpark (and optional Qwen)
 
 The normal setup includes [Inferact's Kimi-K3-DSpark](https://huggingface.co/Inferact/Kimi-K3-DSpark). It takes **6.635 GiB on disk** and approximately **4.49 GiB** when admitted at runtime. Deltafin avoids materializing DSpark's redundant copy of K3's embedding. Chat and server requests use DSpark automatically when beneficial; any failures, insufficient headroom, or bad live economics simply leaves full K3 running by itself.

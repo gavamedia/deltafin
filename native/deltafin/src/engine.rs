@@ -40,7 +40,6 @@ use crate::experts::{
     ExpertStorageLayout, ExpertUnionReadBatch, ExpertUnionReadTicket, K3_EXPERT_BASE_UNION_MAX,
     K3_EXPERT_SOURCE_BYTES, K3_EXPERT_TOP_K, K3_EXPERT_UNION_MAX, RawExpertCorpus,
 };
-use crate::inventory::PINNED_INVENTORY_SHA256;
 use crate::model::ModelSpec;
 use crate::openai::{
     AuthoritativeTarget, ClientPresence, FinishReason, StreamGenerationError, StreamPublication,
@@ -1280,6 +1279,16 @@ impl NativeTargetEngine {
             RouterTrace::open(config.router_trace_mode, router_trace_path.as_deref())?;
 
         let model = ModelSpec::load_from_root(&model_root)?;
+        let target_source =
+            crate::inventory::require_installed_target(&model_root, model.target)?;
+        if let Some(dsa) = model.dsa {
+            eprintln!(
+                "[native] {}: DSA full-attention layers run as exact dense MLA; context is limited to {} tokens, where the sparse top-{} selects every position",
+                target_source.label,
+                model.exact_context_tokens(),
+                dsa.index_topk
+            );
+        }
         let program = TargetProgram::compile_with_representation(&model, representation)?;
         let layout = SourceLayout::under(&model_root);
         if representation == SpineRepresentation::QuantizedInt8 && !layout.int8_tensors.is_dir() {
@@ -1927,11 +1936,11 @@ impl NativeTargetEngine {
         // persistent layer/expert arena high-water phase.
         bind_target_globals_once(&provider, &global_plans)?;
         let dspark =
-            build_native_draft_slot(config, &provider, &model_root, device, eagle3_context)?;
+            build_native_draft_slot(config, &provider, &model_root, target_source, device, eagle3_context)?;
         let qwen =
             QwenRuntime::from_plan(qwen_plan, &provider, &model_root, Arc::clone(&tokenizer));
         let target_reuse_identity = TargetReuseIdentity {
-            model_inventory: PINNED_INVENTORY_SHA256,
+            model_inventory: target_source.inventory_sha256,
             device,
             spine: program.representation(),
             expert_backend,
@@ -3070,6 +3079,7 @@ fn build_native_draft_slot(
     config: &RuntimeConfig,
     provider: &NativeProviderSession,
     model_root: &Path,
+    target_source: &'static crate::k3_source::TargetSource,
     device: Device,
     eagle3_context: usize,
 ) -> Result<DSparkRuntime<NativeDraftBackend>> {
@@ -3078,7 +3088,14 @@ fn build_native_draft_slot(
         let loaded = (|| -> Result<NativeEagle3Backend> {
             let checkpoint =
                 Eagle3Checkpoint::open(&model_root.join(eagle3_provider::DIRECTORY))?;
-            NativeEagle3Backend::bind(provider, &checkpoint, model_root, device, eagle3_context)
+            NativeEagle3Backend::bind(
+                provider,
+                &checkpoint,
+                model_root,
+                target_source,
+                device,
+                eagle3_context,
+            )
         })();
         let backend = match (config.eagle3, loaded) {
             (_, Ok(backend)) => {
@@ -3103,13 +3120,14 @@ fn build_native_draft_slot(
         )
         .map_err(|error| DeltafinError::new(format!("configure native EAGLE-3 runtime: {error}")));
     }
-    build_native_dspark(config, provider, model_root, device)
+    build_native_dspark(config, provider, model_root, target_source, device)
 }
 
 fn build_native_dspark(
     config: &RuntimeConfig,
     provider: &NativeProviderSession,
     model_root: &Path,
+    target_source: &'static crate::k3_source::TargetSource,
     device: Device,
 ) -> Result<DSparkRuntime<NativeDraftBackend>> {
     let runtime_config = DSparkRuntimeConfig {
@@ -3131,7 +3149,7 @@ fn build_native_dspark(
                 ));
             }
             let checkpoint = DSparkCheckpoint::open_official(&directory)?;
-            NativeDSparkBackend::bind(provider, &checkpoint, model_root, device)
+            NativeDSparkBackend::bind(provider, &checkpoint, model_root, target_source, device)
         })();
         match (config.dspark, loaded) {
             (_, Ok(backend)) => Some(NativeDraftBackend::DSpark(backend)),
@@ -8410,9 +8428,14 @@ fn context_growth_budget(model: &ModelSpec) -> Result<ContextGrowthBudget> {
         .ok_or_else(|| DeltafinError::new("initial MLA cache budget overflows u64"))?;
     let model_max_context_tokens = u64::try_from(model.max_position_embeddings)
         .map_err(|_| DeltafinError::new("model context bound does not fit u64"))?;
+    // A DSA target (K3.1) is exact under dense MLA only while its sparse
+    // top-k selects every position; beyond that the unimplemented indexer
+    // would choose, so the bound fails closed there.
+    let exact_context_tokens = u64::try_from(model.exact_context_tokens())
+        .map_err(|_| DeltafinError::new("model exact context bound does not fit u64"))?;
     let admitted_expanded_context_tokens = (K3_MLA_STORAGE_BUDGET_PER_LAYER_BYTES
         / bytes_per_layer_token)
-        .min(model_max_context_tokens);
+        .min(exact_context_tokens);
     if admitted_expanded_context_tokens < K3_MLA_INITIAL_CAPACITY {
         return Err(DeltafinError::new(
             "expanded MLA storage budget cannot admit its initial capacity",

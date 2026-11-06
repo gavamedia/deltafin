@@ -1,4 +1,4 @@
-//! Native metadata-only setup for the pinned Kimi K3 checkpoint.
+//! Native metadata-only setup for a pinned Kimi K3-family checkpoint.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -11,11 +11,10 @@ use crate::cli::SetupK3Args;
 use crate::dspark_checkpoint::strict_json;
 use crate::error::{DeltafinError, Result};
 use crate::inventory::{
-    INVENTORY_FILENAME, InventoryDocument, K3Inventory, MAX_HEADER_BYTES, PINNED_INVENTORY_BYTES,
-    PINNED_INVENTORY_SHA256, PINNED_INVENTORY_TENSORS, SHARD_COUNT, TensorRecord,
-    validate_document, validate_tensor_name, write_canonical_inventory,
+    INVENTORY_FILENAME, InventoryDocument, K3Inventory, MAX_HEADER_BYTES, SHARD_COUNT,
+    TensorRecord, validate_document, validate_tensor_name, write_canonical_inventory,
 };
-use crate::k3_source::{self, NATIVE_METADATA_FILES, PinnedMetadataFile};
+use crate::k3_source::{self, PinnedMetadataFile, TARGET_SOURCES, TargetSource};
 use crate::model::ModelSpec;
 use crate::packfile::digest_bytes;
 use crate::tokenizer::K3Tokenizer;
@@ -35,39 +34,55 @@ pub(crate) fn run(arguments: SetupK3Args) -> Result<()> {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let metadata = root.join("k3-meta");
     if arguments.check {
-        audit_local(&metadata)?;
+        let inventory = audit_local(&metadata)?;
+        if let Some(wanted) = arguments.target
+            && wanted != inventory.source()
+        {
+            return Err(DeltafinError::new(format!(
+                "installed metadata is {}, not the requested {}",
+                inventory.source().label,
+                wanted.label
+            )));
+        }
         println!(
-            "K3 metadata audit passed: {}@{} at {}",
-            k3_source::MODEL_REPOSITORY,
-            k3_source::MODEL_REVISION,
+            "{} metadata audit passed: {}@{} at {}",
+            inventory.source().label,
+            inventory.source().repository,
+            inventory.source().revision,
             metadata.display()
         );
         return Ok(());
     }
     debug_assert!(arguments.meta_only);
     let mut transport = NativeHttpsTransport;
-    install(&metadata, &mut transport)
+    install(&metadata, default_target(arguments.target), &mut transport)
+}
+
+/// The target a setup installs when none was named: K3, the original
+/// pinned checkpoint, so existing scripted installs keep their meaning.
+pub(crate) fn default_target(requested: Option<&'static TargetSource>) -> &'static TargetSource {
+    requested.unwrap_or(&k3_source::K3_SOURCE)
 }
 
 /// Install the pinned inert metadata at an explicit model root.
 ///
 /// One-shot setup uses this boundary instead of changing `DELTAFIN_ROOT`,
 /// which is process-global and therefore unsafe to use as an internal API.
-pub(crate) fn install_at(root: &Path) -> Result<()> {
+pub(crate) fn install_at(root: &Path, source: &'static TargetSource) -> Result<()> {
     let mut transport = NativeHttpsTransport;
-    install(&root.join("k3-meta"), &mut transport)
+    install(&root.join("k3-meta"), source, &mut transport)
 }
 
 /// Exact logical bytes in the immutable metadata payload and inventory.
-pub(crate) fn exact_payload_bytes() -> u64 {
-    NATIVE_METADATA_FILES
-        .iter()
-        .map(|spec| spec.size)
-        .sum::<u64>()
-        + PINNED_INVENTORY_BYTES
+pub(crate) fn exact_payload_bytes(source: &TargetSource) -> u64 {
+    source.exact_payload_bytes()
 }
 
-fn install(destination: &Path, transport: &mut dyn Transport) -> Result<()> {
+fn install(
+    destination: &Path,
+    source: &'static TargetSource,
+    transport: &mut dyn Transport,
+) -> Result<()> {
     let destination = absolute_path(destination)?;
     let parent = destination
         .parent()
@@ -77,9 +92,19 @@ fn install(destination: &Path, transport: &mut dyn Transport) -> Result<()> {
     match sys_fs::lstat(&destination) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
             ensure_spotlight_marker(&destination)?;
-            audit_local(&destination)?;
+            let installed = audit_local(&destination)?;
+            if installed.source() != source {
+                return Err(DeltafinError::new(format!(
+                    "{} metadata is already installed at {}; refusing to replace it with {}. \
+                     Move the old model root aside to install another target",
+                    installed.source().label,
+                    destination.display(),
+                    source.label
+                )));
+            }
             println!(
-                "K3 metadata is already installed and verified at {}",
+                "{} metadata is already installed and verified at {}",
+                source.label,
                 destination.display()
             );
             return Ok(());
@@ -120,30 +145,66 @@ fn install(destination: &Path, transport: &mut dyn Transport) -> Result<()> {
     }
     ensure_spotlight_marker(&staging)?;
     validate_staging_names(&staging)?;
-    let base = k3_source::base_url()?;
-    for spec in &NATIVE_METADATA_FILES {
-        fetch_metadata_file(&base, spec, &staging, transport)?;
+    let base = source.base_url()?;
+    for spec in &source.metadata_files {
+        fetch_metadata_file(source, &base, spec, &staging, transport)?;
     }
-    ModelSpec::load(&staging.join("config.json"))?;
+    require_target_config(&staging, source)?;
     K3Tokenizer::load_from_root(&staging)?;
 
     let inventory_path = staging.join(INVENTORY_FILENAME);
     if sys_fs::lstat(&inventory_path).is_ok() {
-        K3Inventory::load(&inventory_path)?;
+        require_inventory_target(&K3Inventory::load(&inventory_path)?, source)?;
     } else {
-        let (document, order) = build_inventory(transport, &base, PINNED_INVENTORY_TENSORS)?;
-        publish_inventory(&staging, &document, &order)?;
+        let (document, order) = build_inventory(transport, &base, source.inventory_tensors)?;
+        publish_inventory(&staging, source, &document, &order)?;
     }
     audit_local(&staging)?;
     rename_noreplace(&staging, &destination)?;
     fsync_directory(parent)?;
     audit_local(&destination)?;
     println!(
-        "K3 inert metadata and {}-tensor inventory installed at {}. Weights were not downloaded.",
-        PINNED_INVENTORY_TENSORS,
+        "{} inert metadata and {}-tensor inventory installed at {}. Weights were not downloaded.",
+        source.label,
+        source.inventory_tensors,
         destination.display()
     );
     Ok(())
+}
+
+fn require_target_config(directory: &Path, source: &TargetSource) -> Result<ModelSpec> {
+    let spec = ModelSpec::load(&directory.join("config.json"))?;
+    if spec.target != source.model {
+        return Err(DeltafinError::new(format!(
+            "config.json describes {:?}, but the pinned metadata belongs to {}",
+            spec.target, source.label
+        )));
+    }
+    Ok(spec)
+}
+
+fn require_inventory_target(inventory: &K3Inventory, source: &TargetSource) -> Result<()> {
+    if inventory.source() != source {
+        return Err(DeltafinError::new(format!(
+            "staged tensor inventory belongs to {}, not {}",
+            inventory.source().label,
+            source.label
+        )));
+    }
+    Ok(())
+}
+
+/// The pinned target whose metadata is installed under `root`, or `None` on a
+/// root without `k3-meta`.  Identification is by inventory size only; callers
+/// that act on the installation authenticate it with
+/// [`load_installed_inventory`].
+pub(crate) fn installed_target_at(root: &Path) -> Result<Option<&'static TargetSource>> {
+    let directory = root.join("k3-meta");
+    match sys_fs::lstat(&directory) {
+        Ok(_) => installed_target(&directory).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error("inspect K3 metadata destination", &directory, error)),
+    }
 }
 
 pub(crate) fn load_installed_inventory(root: &Path) -> Result<K3Inventory> {
@@ -154,38 +215,54 @@ pub(crate) fn load_installed_inventory(root: &Path) -> Result<K3Inventory> {
     })
 }
 
+/// Which pinned target an installed metadata directory claims to be, from
+/// the size of its inventory.  Every byte is then authenticated against that
+/// target's complete pin set; the size alone proves nothing.
+fn installed_target(directory: &Path) -> Result<&'static TargetSource> {
+    let path = directory.join(INVENTORY_FILENAME);
+    let metadata = sys_fs::lstat(&path)
+        .map_err(|error| io_error("inspect K3 tensor inventory", &path, error))?;
+    TargetSource::for_inventory_size(metadata.len()).ok_or_else(|| {
+        DeltafinError::new(format!(
+            "K3 tensor inventory {} has {} bytes, which matches no pinned target",
+            path.display(),
+            metadata.len()
+        ))
+    })
+}
+
 fn audit_local(directory: &Path) -> Result<K3Inventory> {
     require_real_directory(directory)?;
     validate_spotlight_marker(directory)?;
-    for spec in &NATIVE_METADATA_FILES {
-        verify_regular_digest(&directory.join(spec.name), spec.size, spec.sha256)?;
-    }
-    verify_regular_digest(
-        &directory.join(INVENTORY_FILENAME),
-        PINNED_INVENTORY_BYTES,
-        PINNED_INVENTORY_SHA256,
-    )?;
-    ModelSpec::load(&directory.join("config.json"))?;
+    let source = installed_target(directory)?;
+    authenticate_pinned_files(directory, source)?;
+    require_target_config(directory, source)?;
     K3Tokenizer::load_from_root(directory)?;
     let inventory = K3Inventory::load(&directory.join(INVENTORY_FILENAME))?;
-    if inventory.len() != PINNED_INVENTORY_TENSORS {
+    require_inventory_target(&inventory, source)?;
+    if inventory.len() != source.inventory_tensors {
         return Err(DeltafinError::new("K3 inventory tensor count changed"));
     }
     // The semantic validators reopen their inert inputs. Reauthenticate every
     // path after parsing so a cooperative concurrent replacement cannot turn
     // a successful check into validation of bytes other than the pinned set.
-    for spec in &NATIVE_METADATA_FILES {
+    authenticate_pinned_files(directory, source)?;
+    Ok(inventory)
+}
+
+fn authenticate_pinned_files(directory: &Path, source: &TargetSource) -> Result<()> {
+    for spec in &source.metadata_files {
         verify_regular_digest(&directory.join(spec.name), spec.size, spec.sha256)?;
     }
     verify_regular_digest(
         &directory.join(INVENTORY_FILENAME),
-        PINNED_INVENTORY_BYTES,
-        PINNED_INVENTORY_SHA256,
-    )?;
-    Ok(inventory)
+        source.inventory_bytes,
+        source.inventory_sha256,
+    )
 }
 
 fn fetch_metadata_file(
+    source: &TargetSource,
     base: &str,
     spec: &PinnedMetadataFile,
     directory: &Path,
@@ -206,7 +283,7 @@ fn fetch_metadata_file(
     );
     let meta = transport.transfer(
         &Request {
-            url: k3_source::metadata_url(base, spec.name)?,
+            url: source.metadata_url(base, spec.name)?,
             range: None,
             user_agent: USER_AGENT,
             timeout: TimeoutPolicy::Metadata,
@@ -448,32 +525,33 @@ fn parse_shard_header(
 
 fn publish_inventory(
     directory: &Path,
+    source: &TargetSource,
     document: &InventoryDocument,
     order: &[String],
 ) -> Result<()> {
-    validate_document(document, PINNED_INVENTORY_TENSORS)?;
+    validate_document(document, source.inventory_tensors)?;
     let destination = directory.join(INVENTORY_FILENAME);
     let part = suffix_path(&destination, ".part")?;
     let mut file = secure_create_new(&part, 0o600)?;
-    write_canonical_inventory(&mut file, order, document, PINNED_INVENTORY_TENSORS)?;
+    write_canonical_inventory(&mut file, order, document, source.inventory_tensors)?;
     file.sync_all()
         .map_err(|error| io_error("fsync K3 inventory partial", &part, error))?;
-    verify_regular_digest(&part, PINNED_INVENTORY_BYTES, PINNED_INVENTORY_SHA256)?;
+    verify_regular_digest(&part, source.inventory_bytes, source.inventory_sha256)?;
     rename_noreplace(&part, &destination)?;
     fsync_directory(directory)?;
-    K3Inventory::load(&destination)?;
+    require_inventory_target(&K3Inventory::load(&destination)?, source)?;
     Ok(())
 }
 
 fn validate_staging_names(directory: &Path) -> Result<()> {
-    let mut allowed: BTreeSet<_> = NATIVE_METADATA_FILES
+    let names = TARGET_SOURCES
         .iter()
-        .map(|spec| spec.name.to_owned())
-        .collect();
+        .flat_map(|source| source.metadata_files.iter().map(|spec| spec.name));
+    let mut allowed: BTreeSet<String> = names.clone().map(str::to_owned).collect();
     allowed.insert(INVENTORY_FILENAME.into());
     allowed.insert(SPOTLIGHT_MARKER.into());
-    for spec in &NATIVE_METADATA_FILES {
-        allowed.insert(format!("{}.part", spec.name));
+    for name in names {
+        allowed.insert(format!("{name}.part"));
     }
     allowed.insert(format!("{INVENTORY_FILENAME}.part"));
     for entry in fs::read_dir(directory)
@@ -722,12 +800,15 @@ mod tests {
     #[test]
     fn executable_upstream_files_are_outside_the_native_allowlist() {
         let base = k3_source::base_url_from("fixture.invalid", "/pinned/").unwrap();
-        for name in [
-            "modeling_kimi_k3.py",
-            "tokenization_kimi.py",
-            "encoding_k3.py",
-        ] {
-            assert!(k3_source::metadata_url(&base, name).is_err());
+        for source in TARGET_SOURCES {
+            for name in [
+                "modeling_kimi_k3.py",
+                "configuration_kimi_k3.py",
+                "tokenization_kimi.py",
+                "encoding_k3.py",
+            ] {
+                assert!(source.metadata_url(&base, name).is_err());
+            }
         }
     }
 
@@ -750,6 +831,7 @@ mod tests {
             requests: Vec::new(),
         };
         fetch_metadata_file(
+            &k3_source::K3_SOURCE,
             "https://fixture.invalid/pinned/",
             &spec,
             &directory,

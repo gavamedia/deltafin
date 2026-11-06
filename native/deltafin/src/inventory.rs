@@ -1,7 +1,9 @@
-//! Strict native validation of K3's generated Safetensors inventory.
+//! Strict native validation of the generated Safetensors inventory of a
+//! pinned K3-family target (K3 or K3.1 Pro).
 //!
 //! The inventory is not merely a convenient index.  Its exact bytes are tied
-//! to Moonshot's pinned 96-shard checkpoint, and every tensor name later
+//! to Moonshot's pinned 96-shard checkpoint, and identify which pinned target
+//! is installed (see [`TargetSource::for_inventory`]).  Every tensor name later
 //! becomes a local filename.  Load therefore authenticates the complete file
 //! before parsing it, rejects symlinks and pathname races, and revalidates all
 //! shapes, byte ranges, shard identities, and per-shard contiguity.
@@ -14,21 +16,16 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DeltafinError, Result};
-use crate::packfile::{Digest, digest_bytes};
+use crate::k3_source::TargetSource;
+use crate::packfile::digest_bytes;
 use crate::sys::fs as sys_fs;
 
 pub const INVENTORY_FILENAME: &str = "tensor_inventory_offsets.json";
-pub const PINNED_INVENTORY_BYTES: u64 = 108_581_016;
-pub const PINNED_INVENTORY_TENSORS: usize = 497_220;
 pub const SHARD_COUNT: usize = 96;
 pub const MAX_HEADER_BYTES: u64 = 128 << 20;
 const MAX_TENSOR_RANK: usize = 16;
 const MAX_DIMENSION: u64 = 1 << 31;
 const MAX_SHARD_DATA_BYTES: u64 = 1 << 40;
-pub const PINNED_INVENTORY_SHA256: Digest = [
-    0xb2, 0x87, 0xe9, 0x65, 0x9a, 0xfb, 0xfd, 0x36, 0x1b, 0x14, 0x85, 0x72, 0x1a, 0x67, 0x03, 0xa5,
-    0xbc, 0x55, 0xbb, 0x83, 0x99, 0xed, 0x07, 0x4a, 0x1e, 0x5a, 0x29, 0x80, 0x39, 0x58, 0xb4, 0x25,
-];
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,6 +132,35 @@ fn write_json_string(target: &mut impl Write, value: &str) -> Result<()> {
 #[derive(Debug)]
 pub struct K3Inventory {
     document: InventoryDocument,
+    source: &'static TargetSource,
+}
+
+/// Cheap startup cross-check that the installed inventory belongs to the same
+/// pinned target as the installed `config.json`.  Only the inventory's size is
+/// read here: a mixed root (one target's config beside the other's inventory)
+/// is rejected without hashing 108 MB, while full authentication stays with
+/// [`K3Inventory::load`] and `setup-k3 --check`.
+pub fn require_installed_target(
+    root: &Path,
+    target: crate::k3_source::TargetModel,
+) -> Result<&'static TargetSource> {
+    let path = root.join("k3-meta").join(INVENTORY_FILENAME);
+    let metadata =
+        sys_fs::lstat(&path).map_err(|error| io_error("inspect K3 tensor inventory", &path, error))?;
+    match TargetSource::for_inventory_size(metadata.len()) {
+        Some(source) if source.model == target => Ok(source),
+        Some(source) => Err(DeltafinError::new(format!(
+            "installed config.json is {:?} but the tensor inventory at {} is {}; reinstall the metadata with `deltafin setup-k3`",
+            target,
+            path.display(),
+            source.label
+        ))),
+        None => Err(DeltafinError::new(format!(
+            "K3 tensor inventory {} has {} bytes, which matches no pinned target",
+            path.display(),
+            metadata.len()
+        ))),
+    }
 }
 
 impl K3Inventory {
@@ -143,20 +169,31 @@ impl K3Inventory {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = read_authenticated_inventory(path)?;
+        let (raw, source) = read_authenticated_inventory(path)?;
         let document: InventoryDocument = serde_json::from_slice(&raw).map_err(|error| {
             DeltafinError::new(format!(
-                "parse authenticated K3 tensor inventory {}: {error}",
+                "parse authenticated {} tensor inventory {}: {error}",
+                source.label,
                 path.display()
             ))
         })?;
-        validate_document(&document, PINNED_INVENTORY_TENSORS)?;
-        Ok(Self { document })
+        validate_document(&document, source.inventory_tensors)?;
+        Ok(Self { document, source })
     }
 
-    pub fn from_authenticated_document(document: InventoryDocument) -> Result<Self> {
-        validate_document(&document, PINNED_INVENTORY_TENSORS)?;
-        Ok(Self { document })
+    /// Wrap a document whose bytes the caller has already authenticated
+    /// against `source`'s pinned inventory digest.
+    pub fn from_authenticated_document(
+        document: InventoryDocument,
+        source: &'static TargetSource,
+    ) -> Result<Self> {
+        validate_document(&document, source.inventory_tensors)?;
+        Ok(Self { document, source })
+    }
+
+    /// The pinned target checkpoint whose inventory digest this matched.
+    pub fn source(&self) -> &'static TargetSource {
+        self.source
     }
 
     pub fn len(&self) -> usize {
@@ -313,7 +350,7 @@ fn parse_shard_name(name: &str) -> Result<usize> {
     Ok(one_based - 1)
 }
 
-fn read_authenticated_inventory(path: &Path) -> Result<Vec<u8>> {
+fn read_authenticated_inventory(path: &Path) -> Result<(Vec<u8>, &'static TargetSource)> {
     let before = sys_fs::lstat(path)
         .map_err(|error| io_error("inspect K3 tensor inventory", path, error))?;
     if before.file_type().is_symlink() || !before.is_file() {
@@ -322,12 +359,17 @@ fn read_authenticated_inventory(path: &Path) -> Result<Vec<u8>> {
             path.display()
         )));
     }
-    if before.len() != PINNED_INVENTORY_BYTES {
-        return Err(DeltafinError::new(format!(
-            "K3 tensor inventory has {} bytes; pinned revision requires {PINNED_INVENTORY_BYTES}",
-            before.len()
-        )));
-    }
+    let source = TargetSource::for_inventory_size(before.len()).ok_or_else(|| {
+        let pinned: Vec<_> = crate::k3_source::TARGET_SOURCES
+            .iter()
+            .map(|source| format!("{} for {}", source.inventory_bytes, source.label))
+            .collect();
+        DeltafinError::new(format!(
+            "K3 tensor inventory has {} bytes; pinned revisions require {}",
+            before.len(),
+            pinned.join(" or ")
+        ))
+    })?;
     let mut file =
         File::open(path).map_err(|error| io_error("open K3 tensor inventory", path, error))?;
     let opened = sys_fs::fstat(&file)
@@ -342,7 +384,7 @@ fn read_authenticated_inventory(path: &Path) -> Result<Vec<u8>> {
             path.display()
         )));
     }
-    let capacity = usize::try_from(PINNED_INVENTORY_BYTES)
+    let capacity = usize::try_from(source.inventory_bytes)
         .map_err(|_| DeltafinError::new("K3 tensor inventory does not fit this host"))?;
     let mut raw = Vec::with_capacity(capacity);
     file.read_to_end(&mut raw)
@@ -352,20 +394,21 @@ fn read_authenticated_inventory(path: &Path) -> Result<Vec<u8>> {
     if after.dev() != opened.dev()
         || after.ino() != opened.ino()
         || after.len() != opened.len()
-        || raw.len() as u64 != PINNED_INVENTORY_BYTES
+        || raw.len() as u64 != source.inventory_bytes
     {
         return Err(DeltafinError::new(format!(
             "K3 tensor inventory changed while it was read: {}",
             path.display()
         )));
     }
-    if digest_bytes(&raw) != PINNED_INVENTORY_SHA256 {
+    if digest_bytes(&raw) != source.inventory_sha256 {
         return Err(DeltafinError::new(format!(
-            "K3 tensor inventory SHA-256 does not match the pinned checkpoint: {}",
+            "K3 tensor inventory SHA-256 does not match the pinned {} checkpoint: {}",
+            source.label,
             path.display()
         )));
     }
-    Ok(raw)
+    Ok((raw, source))
 }
 
 fn io_error(operation: &str, path: &Path, error: std::io::Error) -> DeltafinError {
@@ -448,7 +491,7 @@ mod tests {
     fn validates_the_installed_complete_inventory() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let inventory = K3Inventory::load_from_root(&root).unwrap();
-        assert_eq!(inventory.len(), PINNED_INVENTORY_TENSORS);
+        assert_eq!(inventory.len(), inventory.source().inventory_tensors);
     }
 
     #[test]
@@ -467,11 +510,11 @@ mod tests {
             &mut canonical,
             &order,
             authenticated.document(),
-            PINNED_INVENTORY_TENSORS,
+            authenticated.source().inventory_tensors,
         )
         .unwrap();
-        assert_eq!(canonical.len() as u64, PINNED_INVENTORY_BYTES);
-        assert_eq!(digest_bytes(&canonical), PINNED_INVENTORY_SHA256);
+        assert_eq!(canonical.len() as u64, authenticated.source().inventory_bytes);
+        assert_eq!(digest_bytes(&canonical), authenticated.source().inventory_sha256);
         assert_eq!(canonical, raw);
     }
 }

@@ -28,7 +28,6 @@ use crate::dspark_provider::{
 use crate::dspark_runtime::{BackendFailure, BackendProposal, DraftBackend, ModelIdentity};
 use crate::embedding::{EmbeddingArena, EmbeddingTable};
 use crate::error::{DeltafinError, Result};
-use crate::inventory::PINNED_INVENTORY_SHA256;
 use crate::packfile::digest_open_file;
 use crate::platform::Device;
 use crate::provider::{NativeProviderSession, ProviderTensor, SessionInner};
@@ -884,6 +883,7 @@ impl NativeEagle3Backend {
         session: &NativeProviderSession,
         checkpoint: &Eagle3Checkpoint,
         model_root: &Path,
+        target_source: &crate::k3_source::TargetSource,
         device: Device,
         context: usize,
     ) -> Result<Self> {
@@ -901,7 +901,7 @@ impl NativeEagle3Backend {
             "deltafin-native-eagle3.1-v1",
             digest_from_hex(WEIGHTS_SHA256)?,
             "moonshotai/Kimi-K3 mxfp4",
-            hex_digest(&PINNED_INVENTORY_SHA256),
+            hex_digest(&target_source.inventory_sha256),
             "deltafin-k3-tokenizer-contract-v1",
             format!("layers=1,hidden={HIDDEN},kv=512,rope=64,taps=1/45/89,max={context}"),
             "bf16-rms-fp32-yarn-adjacent-v1",

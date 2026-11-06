@@ -1783,7 +1783,11 @@ mod tests {
         assert_eq!(expert_records, K3_EXPERT_INVENTORY_RECORDS);
         assert_eq!(vision_tensors, K3_VISION_TENSORS);
         assert_eq!(mm_projector_tensors, K3_MM_PROJECTOR_TENSORS);
-        assert_eq!(actual_language.len(), K3_LANGUAGE_RESIDENT_TENSORS);
+        let indexer_tensors = if model.dsa.is_some() { 5 * model.mla_layers() } else { 0 };
+        assert_eq!(
+            actual_language.len(),
+            K3_LANGUAGE_RESIDENT_TENSORS + indexer_tensors
+        );
 
         for (name, (dtype, shape)) in expected {
             let record = actual_language.remove(name).unwrap_or_else(|| {
@@ -1791,6 +1795,36 @@ mod tests {
             });
             assert_eq!(record.dtype, dtype, "dtype mismatch for {name}");
             assert_eq!(record.shape.as_slice(), shape, "shape mismatch for {name}");
+        }
+        // K3.1's DSA indexer is the only part of a checkpoint the native
+        // program may leave unread, and only because the runtime admits a DSA
+        // target solely within the context where its top-k selects every
+        // position.  Pin its exact tensors so nothing else can hide here.
+        if let Some(dsa) = model.dsa {
+            let hidden = model.hidden_size as u64;
+            let q_lora = model.q_lora_rank as u64;
+            let heads = dsa.index_num_heads as u64;
+            let head_dim = dsa.index_head_dim as u64;
+            for (zero_based, kind) in model.layers.iter().enumerate() {
+                if *kind != crate::model::LayerKind::Mla {
+                    continue;
+                }
+                let prefix = format!("language_model.model.layers.{zero_based}.self_attn.indexer");
+                for (suffix, shape) in [
+                    ("wq_b.weight", vec![heads * head_dim, q_lora]),
+                    ("wk.weight", vec![head_dim, hidden]),
+                    ("weights_proj.weight", vec![heads, hidden]),
+                    ("k_norm.weight", vec![head_dim]),
+                    ("k_norm.bias", vec![head_dim]),
+                ] {
+                    let name = format!("{prefix}.{suffix}");
+                    let record = actual_language
+                        .remove(name.as_str())
+                        .unwrap_or_else(|| panic!("DSA indexer tensor is absent: {name}"));
+                    assert_eq!(record.dtype, "BF16", "dtype mismatch for {name}");
+                    assert_eq!(record.shape, shape, "shape mismatch for {name}");
+                }
+            }
         }
         assert!(
             actual_language.is_empty(),
