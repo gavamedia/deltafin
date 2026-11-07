@@ -1632,6 +1632,9 @@ fn download_resumable(
             .set_len(committed)
             .map_err(|error| io_error("truncate interrupted weight chunk", part, error))?;
     }
+    output
+        .seek(SeekFrom::Start(committed))
+        .map_err(|error| io_error("position resumable weight partial", part, error))?;
     while committed < expected {
         let count = (expected - committed).min(TRANSFER_CHUNK_BYTES);
         let start = source_start + committed;
@@ -1782,8 +1785,11 @@ fn open_resumable(path: &Path, expected: u64) -> Result<File> {
                     path.display()
                 )));
             }
+            // Write access, not append: an append-only handle on Windows lacks
+            // FILE_WRITE_DATA, so an interrupted chunk could not be truncated.
+            // The caller positions the cursor at the committed end.
             let file = Open::new()
-                .append(true)
+                .write(true)
                 .no_follow()
                 .open(path)
                 .map_err(|error| io_error("open resumable weight partial", path, error))?;
@@ -2418,6 +2424,41 @@ mod tests {
         let request = &requests.lock().unwrap()[0];
         assert_eq!(request.range.as_ref().unwrap().start, start);
         assert_eq!(fs::metadata(part).unwrap().len(), TRANSFER_CHUNK_BYTES + 11);
+    }
+
+    #[test]
+    fn interrupted_chunk_is_truncated_and_refetched_in_place() {
+        let root = TestRoot::new();
+        let part = root.0.join("payload.part");
+        // One committed chunk plus five bytes of an interrupted one.
+        let mut stale = vec![0_u8; TRANSFER_CHUNK_BYTES as usize];
+        stale.extend_from_slice(&[7; 5]);
+        fs::write(&part, &stale).unwrap();
+        let tail = vec![9_u8; 11];
+        let start = 100 + TRANSFER_CHUNK_BYTES;
+        let mut transport = FakeTransport {
+            replies: std::sync::Arc::new(Mutex::new(VecDeque::from([fake(
+                tail.clone(),
+                start,
+                start + 11,
+            )]))),
+            requests: std::sync::Arc::new(Mutex::new(Vec::new())),
+        };
+        download_resumable(
+            "https://example.invalid/shard",
+            100,
+            start + 10,
+            start + 11,
+            &part,
+            &mut transport,
+            &state(TRANSFER_CHUNK_BYTES + 11),
+            &|_| {},
+        )
+        .unwrap();
+        let written = fs::read(&part).unwrap();
+        assert_eq!(written.len() as u64, TRANSFER_CHUNK_BYTES + 11);
+        assert!(written[..TRANSFER_CHUNK_BYTES as usize].iter().all(|&byte| byte == 0));
+        assert_eq!(&written[TRANSFER_CHUNK_BYTES as usize..], tail.as_slice());
     }
 
     #[test]

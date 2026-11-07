@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -828,12 +828,17 @@ fn existing_part_size(path: &Path, maximum: u64) -> Result<u64> {
 }
 
 fn open_part_append(path: &Path, expected_size: u64) -> Result<(File, OpenIdentity)> {
-    let file = Open::new()
+    // Write access, not append: an append-only handle on Windows lacks
+    // FILE_WRITE_DATA, so a rejected response could not be truncated away.
+    // The cursor starts at the verified end, so writes still extend the file.
+    let mut file = Open::new()
         .create(true)
-        .append(true)
+        .write(true)
         .mode(0o600)
         .no_follow()
         .open(path)
+        .map_err(|error| io_error("open partial download safely", path, error))?;
+    file.seek(SeekFrom::End(0))
         .map_err(|error| io_error("open partial download safely", path, error))?;
     let metadata = sys_fs::fstat(&file)
         .map_err(|error| io_error("stat partial download", path, error))?;
