@@ -6175,7 +6175,8 @@ void publish_target_sequence_begin(
     const deltafin::provider_internal::TargetSequenceMode mode,
     const bool capture_dspark_rows, const bool full_commit_only,
     DeltafinProviderTargetSequenceBeginReportV1* report,
-    const bool capture_eagle3_rows = false) {
+    const bool capture_eagle3_rows = false,
+    const bool capture_dspark_k31_rows = false) {
   require_target_session(session);
   if (session.selected.device.is_cuda()) {
     deltafin::provider_internal::enforce_authoritative_cuda_fp32_precision();
@@ -6220,7 +6221,7 @@ void publish_target_sequence_begin(
   auto sequence =
       std::make_unique<deltafin::provider_internal::TargetSequenceTape>(
           bindings, std::move(hidden_rows), mode, capture_dspark_rows,
-          full_commit_only, capture_eagle3_rows);
+          full_commit_only, capture_eagle3_rows, capture_dspark_k31_rows);
   const auto handle = session.allocate_resource();
   const std::uint32_t positions =
       static_cast<std::uint32_t>(sequence->position_count());
@@ -7169,7 +7170,8 @@ extern "C" int32_t deltafin_provider_target_sequence_begin_bf16_v1(
         (request->flags &
          ~(DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_DSPARK_V1 |
            DELTAFIN_PROVIDER_TARGET_SEQUENCE_FULL_COMMIT_ONLY_V1 |
-           DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_EAGLE3_V1)) != 0 ||
+           DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_EAGLE3_V1 |
+           DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_DSPARK_K31_V1)) != 0 ||
         request->reserved0 != 0 ||
         !all_zero(request->reserved)) {
       throw std::invalid_argument(
@@ -7222,9 +7224,13 @@ extern "C" int32_t deltafin_provider_target_sequence_begin_bf16_v1(
     const bool capture_eagle3_rows =
         (request->flags &
          DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_EAGLE3_V1) != 0;
+    const bool capture_dspark_k31_rows =
+        (request->flags &
+         DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_DSPARK_K31_V1) != 0;
     publish_target_sequence_begin(*session, std::move(hidden_rows), mode,
                                   capture_dspark_rows, full_commit_only,
-                                  report, capture_eagle3_rows);
+                                  report, capture_eagle3_rows,
+                                  capture_dspark_k31_rows);
   });
 }
 
@@ -8632,6 +8638,18 @@ DSparkModelWeights bind_dspark_roster(
   return weights;
 }
 
+// Report flags name the geometry a model was created with: none for the K3
+// draft, the K3.1 flag for its draft, and the synthetic flag for canaries.
+std::uint32_t dspark_shape_flags(const DSparkShape& shape) {
+  if (shape.is_exact_k3()) {
+    return 0u;
+  }
+  if (shape.is_exact_k31()) {
+    return static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_K31_V1);
+  }
+  return static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1);
+}
+
 DeltafinProviderDSparkReportV1 dspark_report(
     const DeltafinProviderDSparkHandleV1 handle, const DSparkModel& model,
     const std::uint32_t flags) {
@@ -8668,7 +8686,10 @@ extern "C" int32_t deltafin_provider_dspark_create_v1(
     require_header(request->struct_size, sizeof(*request), request->abi_version,
                    "DSpark create request");
     if (report->struct_size != sizeof(*report) ||
-        (request->flags & ~DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1) != 0 ||
+        (request->flags & ~(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1 |
+                            DELTAFIN_PROVIDER_DSPARK_K31_V1)) != 0 ||
+        request->flags == (DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1 |
+                           DELTAFIN_PROVIDER_DSPARK_K31_V1) ||
         !all_zero(request->reserved)) {
       throw std::invalid_argument(
           "DSpark create report/flags/reserved fields are invalid");
@@ -8679,8 +8700,10 @@ extern "C" int32_t deltafin_provider_dspark_create_v1(
     session->require_open();
     const bool synthetic =
         (request->flags & DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1) != 0;
-    const DSparkShape shape =
-        synthetic ? DSparkShape::small_canary() : DSparkShape::k3();
+    const bool k31 = (request->flags & DELTAFIN_PROVIDER_DSPARK_K31_V1) != 0;
+    const DSparkShape shape = synthetic ? DSparkShape::small_canary()
+                              : k31     ? DSparkShape::k31()
+                                        : DSparkShape::k3();
     DSparkTargetIo target_io;
     if (synthetic) {
       const std::uint64_t expected =
@@ -8787,10 +8810,7 @@ extern "C" int32_t deltafin_provider_dspark_append_target_v1(
     model->append_target_context(context, positions);
     // Both arms must share a type: GCC's -Wextra rejects mixing an unsigned
     // literal with an unscoped enumerator in a conditional expression.
-    const std::uint32_t flags =
-        model->shape().is_exact_k3()
-            ? 0u
-            : static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1);
+    const std::uint32_t flags = dspark_shape_flags(model->shape());
     *report = dspark_report(request->model, *model, flags);
   });
 }
@@ -8850,10 +8870,7 @@ extern "C" int32_t deltafin_provider_dspark_append_target_tensor_v1(
         positions);
     // Both arms must share a type: GCC's -Wextra rejects mixing an unsigned
     // literal with an unscoped enumerator in a conditional expression.
-    const std::uint32_t flags =
-        model->shape().is_exact_k3()
-            ? 0u
-            : static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1);
+    const std::uint32_t flags = dspark_shape_flags(model->shape());
     *report = dspark_report(request->model, *model, flags);
   });
 }
@@ -8912,10 +8929,7 @@ extern "C" int32_t deltafin_provider_dspark_restore_v1(
     model->cache().restore(found->second.snapshot);
     // Both arms must share a type: GCC's -Wextra rejects mixing an unsigned
     // literal with an unscoped enumerator in a conditional expression.
-    const std::uint32_t flags =
-        model->shape().is_exact_k3()
-            ? 0u
-            : static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1);
+    const std::uint32_t flags = dspark_shape_flags(model->shape());
     *report = dspark_report(request->model, *model, flags);
   });
 }

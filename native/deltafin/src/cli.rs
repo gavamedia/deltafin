@@ -14,7 +14,7 @@ Usage:\n\
   deltafin doctor [--runtime-only | --model-root PATH]\n\
   deltafin upgrade\n\
   deltafin setup [--dry-run | --check] [--full | --stream] [--target k3|k3.1] [--include-qwen] [--workers N] [--model-root PATH]\n\
-  deltafin setup-dspark [--check | --audit-only] [--destination PATH]\n\
+  deltafin setup-dspark [--check | --audit-only] [--target k3|k3.1] [--destination PATH]\n\
   deltafin setup-k3 (--meta-only | --check) [--target k3|k3.1] [--model-root PATH]\n\
   deltafin setup-qwen [--check] [--model-root PATH]\n\
   deltafin fetch-weights [OPTIONS]\n\
@@ -99,7 +99,8 @@ Pack-spine options:\n\
 Setup-dspark options:\n\
   --check                Verify an installed checkpoint without network access\n\
   --audit-only           Audit pinned remote metadata/header without tensor payload\n\
-  --destination PATH     Install/check directory (default: DELTAFIN_ROOT/k3-draft-dspark)\n\
+  --target k3|k3.1       Draft for this target (default: the installed target, else k3)\n\
+  --destination PATH     Install/check directory (default: DELTAFIN_ROOT/k3-draft-dspark, or k31-draft-dspark for k3.1)\n\
 \n\
 Setup options:\n\
   --full                 Require the complete local expert pool (fastest inference)\n\
@@ -170,6 +171,8 @@ pub struct SetupDSparkArgs {
     pub check: bool,
     pub audit_only: bool,
     pub destination: Option<PathBuf>,
+    /// Draft for this target; `None` follows the installed target.
+    pub target: Option<&'static crate::k3_source::TargetSource>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1464,6 +1467,12 @@ fn parse_setup_dspark(values: &[String]) -> Result<SetupDSparkArgs> {
             "--destination" => {
                 setup.destination = Some(take_value(values, &mut index, option)?.into());
             }
+            "--target" => {
+                if setup.target.is_some() {
+                    return Err(DeltafinError::new("--target may be supplied only once"));
+                }
+                setup.target = Some(parse_target(take_value(values, &mut index, option)?)?);
+            }
             _ => {
                 return Err(DeltafinError::new(format!(
                     "unknown setup-dspark argument {option:?}; run deltafin --help"
@@ -2099,8 +2108,19 @@ mod tests {
                 check: true,
                 audit_only: false,
                 destination: Some(PathBuf::from("/model/dspark")),
+                target: None,
             })
         );
+        let Command::SetupDSpark(k31) =
+            parse(["deltafin", "setup-dspark", "--target", "k3.1"]).unwrap()
+        else {
+            panic!("expected setup-dspark command")
+        };
+        assert_eq!(
+            k31.target.map(|target| target.model),
+            Some(crate::k3_source::TargetModel::K31Pro)
+        );
+        assert!(parse(["deltafin", "setup-dspark", "--target", "k4"]).is_err());
         assert!(parse(["deltafin", "setup-dspark", "--check", "--audit-only",]).is_err());
     }
 

@@ -16,6 +16,8 @@ namespace deltafin::provider_internal {
 constexpr std::size_t kTargetSequenceMaxPositions = 64;
 constexpr std::array<std::uint32_t, 5> kDSparkTargetCaptureLayers{
     2, 23, 47, 71, 89};
+constexpr std::array<std::uint32_t, 5> kDSparkK31TargetCaptureLayers{
+    75, 79, 83, 87, 91};
 
 enum class TargetSequenceMode : std::uint32_t {
   /* Ordinary prompt ingestion: only the complete chunk may be committed. */
@@ -148,7 +150,8 @@ class TargetSequenceTape {
                      at::Tensor input_hidden_rows, TargetSequenceMode mode,
                      bool capture_dspark_rows = false,
                      bool full_commit_only = false,
-                     bool capture_eagle3_rows = false);
+                     bool capture_eagle3_rows = false,
+                     bool capture_dspark_k31_rows = false);
   ~TargetSequenceTape();
 
   TargetSequenceTape(const TargetSequenceTape&) = delete;

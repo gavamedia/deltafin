@@ -201,6 +201,12 @@ typedef uint64_t DeltafinProviderSpineSourceUseHandleV2;
 enum DeltafinProviderDSparkCreateFlagV1 {
   /* Explicitly model-free compact geometry for native/Rust ABI tests only. */
   DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1 = 1u << 0,
+  /*
+   * Kimi K3.1 Pro's pinned DSpark geometry (96 heads, Markov rank 512, rope
+   * theta 1e6 without all-dimension mscale) and its causal query block.
+   * Without this flag a production create admits only the K3 draft.
+   */
+  DELTAFIN_PROVIDER_DSPARK_K31_V1 = 1u << 1,
 };
 
 enum DeltafinProviderDSparkScalarTypeV1 {
@@ -1295,6 +1301,11 @@ enum DeltafinProviderTargetSequenceBeginFlagV1 {
    * with the DSpark capture; exposed through the same opaque rows tensor.
    */
   DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_EAGLE3_V1 = 1u << 2,
+  /*
+   * Retain BF16 post-layer target rows at the five K3.1 DSpark boundaries
+   * (zero-based 75, 79, 83, 87, 91). Exclusive with both captures above.
+   */
+  DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_DSPARK_K31_V1 = 1u << 3,
 };
 
 enum DeltafinProviderTargetSequenceStateV1 {

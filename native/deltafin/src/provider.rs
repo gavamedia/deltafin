@@ -85,6 +85,7 @@ const TARGET_SEQUENCE_VERIFY: u32 = 2;
 const TARGET_SEQUENCE_CAPTURE_DSPARK: u32 = 1 << 0;
 const TARGET_SEQUENCE_FULL_COMMIT_ONLY: u32 = 1 << 1;
 const TARGET_SEQUENCE_CAPTURE_EAGLE3: u32 = 1 << 2;
+const TARGET_SEQUENCE_CAPTURE_DSPARK_K31: u32 = 1 << 3;
 const TARGET_SEQUENCE_STATE_ACTIVE: u32 = 1;
 const TARGET_SEQUENCE_STATE_WAITING_FOR_EXPERTS: u32 = 2;
 const TARGET_SEQUENCE_STATE_READY_FOR_TAIL: u32 = 3;
@@ -100,6 +101,8 @@ pub(crate) const ROUTE_TOP_K: usize = 16;
 pub(crate) enum ProposalCapture {
     /// DSpark's five post-layer hidden states, BF16 [T, 5H].
     DSpark,
+    /// The K3.1 DSpark draft's five post-layer states (layers 75..91 by 4).
+    DSparkK31,
     /// EAGLE-3's AttnRes stream after layers 1, 45 and 89, BF16 [T, 3H].
     Eagle3,
 }
@@ -108,13 +111,14 @@ impl ProposalCapture {
     const fn flag(self) -> u32 {
         match self {
             Self::DSpark => TARGET_SEQUENCE_CAPTURE_DSPARK,
+            Self::DSparkK31 => TARGET_SEQUENCE_CAPTURE_DSPARK_K31,
             Self::Eagle3 => TARGET_SEQUENCE_CAPTURE_EAGLE3,
         }
     }
 
     pub(crate) const fn columns(self) -> usize {
         match self {
-            Self::DSpark => 5 * 7_168,
+            Self::DSpark | Self::DSparkK31 => 5 * 7_168,
             Self::Eagle3 => 3 * 7_168,
         }
     }
@@ -8903,6 +8907,8 @@ mod tests {
         assert_eq!(TARGET_SEQUENCE_CAPTURE_EAGLE3, 4);
         assert_eq!(ProposalCapture::DSpark.flag(), TARGET_SEQUENCE_CAPTURE_DSPARK);
         assert_eq!(ProposalCapture::Eagle3.flag(), TARGET_SEQUENCE_CAPTURE_EAGLE3);
+        assert_eq!(ProposalCapture::DSparkK31.flag(), 1 << 3);
+        assert_eq!(ProposalCapture::DSparkK31.columns(), 35_840);
         assert_eq!(ProposalCapture::Eagle3.columns(), 21_504);
         assert_eq!(
             TARGET_SEQUENCE_CAPTURE_DSPARK | TARGET_SEQUENCE_FULL_COMMIT_ONLY,
@@ -9364,6 +9370,7 @@ mod tests {
         for capture in [
             None,
             Some(ProposalCapture::DSpark),
+            Some(ProposalCapture::DSparkK31),
             Some(ProposalCapture::Eagle3),
         ] {
             let error = session

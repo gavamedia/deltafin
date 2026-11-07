@@ -113,6 +113,13 @@ impl SetupOptions {
         }
     }
 
+    /// The DSpark draft pinned for this setup's target.
+    pub(crate) fn dspark(&self) -> Result<&'static crate::dspark_checkpoint::DSparkArtifact> {
+        Ok(crate::dspark_checkpoint::DSparkArtifact::for_target(
+            self.target()?.model,
+        ))
+    }
+
     fn limits(&self) -> Result<FetchLimits> {
         if !(1..=MAX_PARALLEL_TRANSFERS).contains(&self.workers) {
             return Err(DeltafinError::new(format!(
@@ -334,7 +341,7 @@ pub(crate) fn run(options: &SetupOptions, progress: &dyn ProgressSink) -> Result
     // Freeze the initially reported auto decision for this transaction.
     plan_for_resolved_mode(options, selected_mode)?.require_capacity()?;
 
-    dspark_setup::install_at(&options.root)?;
+    dspark_setup::install_at(&options.root, options.dspark()?)?;
     if options.include_qwen {
         setup_qwen::install_at(&options.root)?;
     }
@@ -402,8 +409,9 @@ fn inspect_common_requirements(options: &SetupOptions) -> Result<CommonRequireme
         }
     };
 
-    let dspark_total = dspark_setup::exact_install_bytes()?;
-    let dspark_installed = dspark_setup::audited_installed_bytes(&options.root)?;
+    let dspark = options.dspark()?;
+    let dspark_total = dspark_setup::exact_install_bytes(dspark)?;
+    let dspark_installed = dspark_setup::audited_installed_bytes(&options.root, dspark)?;
     let dspark_bytes_missing = checked_sub(dspark_total, dspark_installed, "DSpark bytes")?;
 
     let qwen_bytes_missing = if options.include_qwen {
@@ -736,6 +744,17 @@ mod tests {
             plan.weight_work.bytes_missing,
             K31_PRO_SOURCE.resident_weight_bytes
         );
+        assert_eq!(
+            options.dspark().unwrap(),
+            &crate::dspark_checkpoint::K31_DSPARK
+        );
+        assert_eq!(
+            plan.payload_bytes_missing,
+            K31_PRO_SOURCE.exact_payload_bytes()
+                + dspark_setup::exact_install_bytes(&crate::dspark_checkpoint::K31_DSPARK)
+                    .unwrap()
+                + K31_PRO_SOURCE.resident_weight_bytes
+        );
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
     }
 
@@ -802,7 +821,7 @@ mod tests {
         let options = SetupOptions::full(root.0.clone());
         let plan = plan(&options).unwrap();
         let expected_payload = setup_k3::exact_payload_bytes(&K3_SOURCE)
-            + dspark_setup::exact_install_bytes().unwrap()
+            + dspark_setup::exact_install_bytes(&crate::dspark_checkpoint::K3_DSPARK).unwrap()
             + FULL_WEIGHT_BYTES;
         assert_eq!(plan.metadata_bytes_missing, 111_389_904);
         assert_eq!(plan.weight_work.bytes_missing, FULL_WEIGHT_BYTES);
@@ -827,7 +846,7 @@ mod tests {
         options.mode = SetupMode::Stream;
         let plan = plan(&options).unwrap();
         let expected_payload = setup_k3::exact_payload_bytes(&K3_SOURCE)
-            + dspark_setup::exact_install_bytes().unwrap()
+            + dspark_setup::exact_install_bytes(&crate::dspark_checkpoint::K3_DSPARK).unwrap()
             + RESIDENT_WEIGHT_BYTES;
         assert_eq!(plan.mode, SetupMode::Stream);
         assert_eq!(plan.weight_work.bytes_missing, RESIDENT_WEIGHT_BYTES);

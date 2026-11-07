@@ -13,15 +13,12 @@ use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use crate::dspark_checkpoint::{
-    DSparkCheckpoint, DSparkConfig, OFFICIAL_WEIGHTS_SHA256, OWNED_TENSOR_COUNT,
-    TRAINED_TARGET_REVISION, digest_from_hex,
-};
+use crate::dspark_checkpoint::{DSparkArtifact, DSparkCheckpoint, DSparkConfig, digest_from_hex};
 use crate::dspark_runtime::{BackendFailure, BackendProposal, DraftBackend, ModelIdentity};
 use crate::embedding::{EmbeddingArena, EmbeddingTable};
 use crate::error::{DeltafinError, Result};
 use crate::platform::Device;
-use crate::provider::{NativeProviderSession, ProviderTensor, SessionInner};
+use crate::provider::{NativeProviderSession, ProposalCapture, ProviderTensor, SessionInner};
 use crate::sys::fs as sys_fs;
 
 const ABI_VERSION: u32 = 1;
@@ -31,6 +28,10 @@ const QUERY_ROWS: usize = 7;
 const HIDDEN: usize = 7_168;
 const TARGET_CONTEXT: usize = 5 * HIDDEN;
 const ERROR_CAPACITY: usize = 2_048;
+/// Provider create flag for the model-free compact test geometry.
+const CREATE_SYNTHETIC: u32 = 1 << 0;
+/// Provider create flag selecting the K3.1 draft geometry and causal block.
+const CREATE_K31: u32 = 1 << 1;
 
 /// One borrowed BF16 weight for a proposal-model create call; shared by the
 /// DSpark and EAGLE-3 rosters (`DeltafinProviderDSparkTensorV1`).
@@ -379,7 +380,10 @@ pub struct NativeDSpark {
 impl NativeDSpark {
     pub fn bind(session: &NativeProviderSession, checkpoint: &DSparkCheckpoint) -> Result<Self> {
         checkpoint.verify_full_digest()?;
-        if checkpoint.tensors().len() != OWNED_TENSOR_COUNT + 1 {
+        let artifact = checkpoint.artifact();
+        if checkpoint.tensors().len() != artifact.tensor_count
+            || artifact.owned_tensor_count() != TENSOR_COUNT
+        {
             return Err(DeltafinError::new(
                 "DSpark checkpoint roster changed after admission",
             ));
@@ -429,7 +433,8 @@ impl NativeDSpark {
                 slot.ok_or_else(|| DeltafinError::new("DSpark provider roster is incomplete"))
             })
             .collect::<Result<_>>()?;
-        let model = Self::create(session, &descriptors, ptr::null(), 0, 0)?;
+        let flags = create_flags(artifact);
+        let model = Self::create(session, &descriptors, ptr::null(), 0, flags)?;
         checkpoint.validate_live_identity()?;
         Ok(model)
     }
@@ -489,7 +494,13 @@ impl NativeDSpark {
                 session: lease,
                 handle: report.model,
                 flags,
-                target_context_width: if flags == 0 { TARGET_CONTEXT } else { 40 },
+                // Both production drafts consume five full target rows; only
+                // the synthetic canary is narrower.
+                target_context_width: if flags & CREATE_SYNTHETIC == 0 {
+                    TARGET_CONTEXT
+                } else {
+                    40
+                },
                 state: Mutex::new(State {
                     length: 0,
                     generation: 0,
@@ -862,7 +873,18 @@ impl NativeDSparkProposal {
 /// Engine-facing adapter for the model-free transactional DSpark controller.
 /// It owns a second descriptor for the exact K3 embedding file, but only a
 /// seven-row arena; the 2.35 GiB table is never copied or provider-resident.
+/// The provider create flags naming a production draft's geometry.
+fn create_flags(artifact: &DSparkArtifact) -> u32 {
+    if artifact.causal_query_block {
+        CREATE_K31
+    } else {
+        0
+    }
+}
+
 pub(crate) struct NativeDSparkBackend {
+    config: DSparkConfig,
+    causal_query_block: bool,
     model: NativeDSpark,
     zero: NativeDSparkSnapshot,
     embedding: EmbeddingTable,
@@ -887,32 +909,48 @@ impl NativeDSparkBackend {
         }
         let embedding = EmbeddingTable::open_k3(model_root)?;
         let embedding_arena = EmbeddingArena::new(QUERY_ROWS)?;
-        let weights = digest_from_hex(OFFICIAL_WEIGHTS_SHA256)?;
+        let artifact = checkpoint.artifact();
+        let config = artifact.config;
+        let weights = digest_from_hex(artifact.weights_sha256())?;
         let runtime_revision = hex_digest(&target_source.inventory_sha256);
         let identity = ModelIdentity::new(
             "deltafin-native-dspark-v1",
             weights,
-            TRAINED_TARGET_REVISION,
+            artifact.trained_target_revision,
             runtime_revision,
             "deltafin-k3-tokenizer-contract-v1",
             format!(
-                "layers=5,hidden={},kv={},rope={},max={}",
-                DSparkConfig::OFFICIAL.hidden_size,
-                DSparkConfig::OFFICIAL.kv_lora_rank,
-                DSparkConfig::OFFICIAL.qk_rope_head_dim,
-                DSparkConfig::OFFICIAL.maximum_context,
+                "layers=5,hidden={},heads={},kv={},rope={},markov={},causal={},max={}",
+                config.hidden_size,
+                config.attention_heads,
+                config.kv_lora_rank,
+                config.qk_rope_head_dim,
+                config.markov_rank,
+                artifact.causal_query_block,
+                config.maximum_context,
             ),
             "bf16-rms-fp32-yarn-adjacent-v1",
             device.to_string(),
         )
         .map_err(|error| DeltafinError::new(format!("build DSpark model identity: {error}")))?;
         Ok(Self {
+            config,
+            causal_query_block: artifact.causal_query_block,
             model,
             zero,
             embedding,
             embedding_arena,
             identity,
         })
+    }
+
+    /// The target rows this draft consumes.
+    pub(crate) const fn capture(&self) -> ProposalCapture {
+        if self.causal_query_block {
+            ProposalCapture::DSparkK31
+        } else {
+            ProposalCapture::DSpark
+        }
     }
 }
 
@@ -952,7 +990,7 @@ impl DraftBackend for NativeDSparkBackend {
         pending_token_id: u32,
         max_drafts: u8,
     ) -> std::result::Result<BackendProposal, BackendFailure> {
-        let mut query = [DSparkConfig::OFFICIAL.mask_token_id; QUERY_ROWS];
+        let mut query = [self.config.mask_token_id; QUERY_ROWS];
         query[0] = pending_token_id;
         let embeddings = self
             .embedding

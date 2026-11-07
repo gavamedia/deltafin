@@ -24,7 +24,7 @@ use crate::config::{
 };
 use crate::decode::{DecodeArena, StopReason};
 use crate::draft::{DraftSource, NgramDraftSource};
-use crate::dspark_checkpoint::{DSparkCheckpoint, DSparkConfig, OFFICIAL_PARAMETER_COUNT};
+use crate::dspark_checkpoint::{DSparkArtifact, DSparkCheckpoint, DSparkConfig};
 use crate::draft_backend::NativeDraftBackend;
 use crate::dspark_provider::NativeDSparkBackend;
 use crate::dspark_runtime::{
@@ -1663,7 +1663,7 @@ impl NativeTargetEngine {
         // PILOT storage is likewise fixed before any retained layer is chosen.
         let eagle3_context = eagle3_context(context_growth);
         let slot_model_reserve =
-            draft_slot_provider_reserve(config, &model_root, device, eagle3_context)?;
+            draft_slot_provider_reserve(config, &model_root, device, eagle3_context, model.target)?;
         // A slot drafter verifies through ordinary prefix commits. Withhold
         // the widest verify's prefix record now, as Qwen withholds its
         // verifier: a plan that spends every spare byte on pins and spine
@@ -3138,17 +3138,19 @@ fn build_native_dspark(
         min_auto_speedup: config.dspark_min_auto_speedup,
         ..DSparkRuntimeConfig::default()
     };
-    let directory = model_root.join("k3-draft-dspark");
+    let artifact = DSparkArtifact::for_target(target_source.model);
+    let directory = model_root.join(artifact.directory);
     let eligible = dspark_eligible(config, &directory, device);
     let backend = if eligible {
         let loaded = (|| -> Result<NativeDSparkBackend> {
-            let checkpoint_config = DSparkConfig::load_official(&directory)?;
-            if checkpoint_config != DSparkConfig::OFFICIAL {
-                return Err(DeltafinError::new(
-                    "DSpark configuration differs from the pinned K3 proposal contract",
-                ));
+            let checkpoint_config = DSparkConfig::load(&directory, artifact)?;
+            if checkpoint_config != artifact.config {
+                return Err(DeltafinError::new(format!(
+                    "DSpark configuration differs from the pinned {} proposal contract",
+                    artifact.label
+                )));
             }
-            let checkpoint = DSparkCheckpoint::open_official(&directory)?;
+            let checkpoint = DSparkCheckpoint::open(&directory, artifact)?;
             NativeDSparkBackend::bind(provider, &checkpoint, model_root, target_source, device)
         })();
         match (config.dspark, loaded) {
@@ -3178,29 +3180,26 @@ fn draft_slot_provider_reserve(
     model_root: &Path,
     device: Device,
     eagle3_context: usize,
+    target: crate::k3_source::TargetModel,
 ) -> Result<u64> {
     if eagle3_selected(config, model_root, device) {
         return eagle3_provider::provider_reserve(eagle3_context);
     }
-    dspark_provider_reserve(config, model_root, device)
+    dspark_provider_reserve(config, model_root, device, target)
 }
 
 fn dspark_provider_reserve(
     config: &RuntimeConfig,
     model_root: &Path,
     device: Device,
+    target: crate::k3_source::TargetModel,
 ) -> Result<u64> {
-    if !dspark_eligible(config, &model_root.join("k3-draft-dspark"), device) {
+    let artifact = DSparkArtifact::for_target(target);
+    if !dspark_eligible(config, &model_root.join(artifact.directory), device) {
         return Ok(0);
     }
-    let shape = DSparkConfig::OFFICIAL;
-    let embedding_parameters = shape
-        .vocab_size
-        .checked_mul(shape.hidden_size)
-        .ok_or_else(|| DeltafinError::new("DSpark embedding size overflowed"))?;
-    let owned_parameters = OFFICIAL_PARAMETER_COUNT
-        .checked_sub(embedding_parameters)
-        .ok_or_else(|| DeltafinError::new("DSpark owned parameter count underflowed"))?;
+    let shape = artifact.config;
+    let owned_parameters = artifact.owned_parameter_count();
     let owned_bytes = owned_parameters
         .checked_mul(2)
         .ok_or_else(|| DeltafinError::new("DSpark owned storage overflowed"))?;
@@ -11275,12 +11274,12 @@ mod tests {
         assert!(!eagle3_selected(&config, &root, Device::Cpu));
         assert!(!eagle3_selected(&config, missing, Device::Mps));
         assert_eq!(
-            draft_slot_provider_reserve(&config, &root, Device::Mps, 8_192).unwrap(),
+            draft_slot_provider_reserve(&config, &root, Device::Mps, 8_192, crate::k3_source::TargetModel::K3).unwrap(),
             eagle3_provider::provider_reserve(8_192).unwrap()
         );
         // Without EAGLE the slot falls back to DSpark's own eligibility.
         assert_eq!(
-            draft_slot_provider_reserve(&config, missing, Device::Mps, 8_192).unwrap(),
+            draft_slot_provider_reserve(&config, missing, Device::Mps, 8_192, crate::k3_source::TargetModel::K3).unwrap(),
             0
         );
 
