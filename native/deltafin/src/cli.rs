@@ -129,6 +129,7 @@ Fetch-weights options:\n\
   --experts-only         Install only all 92 x 896 canonical routed experts\n\
   --layers SPEC          Install selected expert layers, e.g. 1-40,45,92 (implies experts-only)\n\
   --workers N            Parallel HTTPS transfers (default: 8, maximum: 16)\n\
+  --from-local DIR       Read the pinned shards from a local download (hf download --local-dir) instead of HTTPS; every shard header is checked against the pinned inventory first\n\
   --model-root PATH      Install root (default: DELTAFIN_ROOT or current directory)\n\
 \n\
 Warm-expert-cache options:\n\
@@ -260,6 +261,7 @@ pub struct FetchWeightsArgs {
     pub layers: Option<Vec<u32>>,
     pub workers: usize,
     pub model_root: Option<PathBuf>,
+    pub from_local: Option<PathBuf>,
 }
 
 /// Copy the int8 spine and the hottest experts onto another drive for
@@ -317,6 +319,7 @@ impl Default for FetchWeightsArgs {
             layers: None,
             workers: crate::weight_fetch::DEFAULT_PARALLEL_TRANSFERS,
             model_root: None,
+            from_local: None,
         }
     }
 }
@@ -1138,6 +1141,12 @@ fn parse_fetch_weights(values: &[String]) -> Result<FetchWeightsArgs> {
             }
             "--model-root" => {
                 fetch.model_root = Some(take_value(values, &mut index, option)?.into());
+            }
+            "--from-local" => {
+                if fetch.from_local.is_some() {
+                    return Err(DeltafinError::new("--from-local may be supplied only once"));
+                }
+                fetch.from_local = Some(take_value(values, &mut index, option)?.into());
             }
             "-h" | "--help" => return Err(DeltafinError::new(HELP)),
             _ => {
@@ -2231,7 +2240,25 @@ mod tests {
                 layers: None,
                 workers: 4,
                 model_root: Some(PathBuf::from("/model")),
+                from_local: None,
             })
+        );
+        let Command::FetchWeights(local) =
+            parse(["deltafin", "fetch-weights", "--from-local", "/hf/k31"]).unwrap()
+        else {
+            panic!("expected fetch-weights command")
+        };
+        assert_eq!(local.from_local, Some(PathBuf::from("/hf/k31")));
+        assert!(
+            parse([
+                "deltafin",
+                "fetch-weights",
+                "--from-local",
+                "/a",
+                "--from-local",
+                "/b",
+            ])
+            .is_err()
         );
         assert!(
             parse([

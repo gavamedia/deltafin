@@ -360,6 +360,251 @@ pub fn execute(plan: &WeightFetchPlan, progress: &dyn ProgressSink) -> Result<We
     )
 }
 
+/// Execute a previously constructed plan from a local copy of the pinned
+/// shards (for example an `hf download --local-dir` tree) instead of HTTPS.
+///
+/// Every shard is admitted first: its byte length and every Safetensors
+/// header entry must equal the authenticated inventory, and a Hugging Face
+/// download receipt, when present, must name the pinned revision. The
+/// unchanged range, publish and split machinery then reads from disk.
+pub fn execute_from_local(
+    plan: &WeightFetchPlan,
+    inventory: &K3Inventory,
+    source_directory: &Path,
+    progress: &dyn ProgressSink,
+) -> Result<WeightFetchProgress> {
+    verify_local_shards(inventory, source_directory, plan.limits.workers)?;
+    execute_guarded_with(
+        plan,
+        progress,
+        || LocalShardTransport {
+            directory: source_directory.to_path_buf(),
+        },
+        available_disk_bytes,
+        HostPlatform::current(),
+    )
+}
+
+/// Check every local shard against the authenticated inventory: exact file
+/// size, exact header length, and an exact tensor roster with matching dtype,
+/// shape and data offsets.
+pub fn verify_local_shards(
+    inventory: &K3Inventory,
+    directory: &Path,
+    workers: usize,
+) -> Result<()> {
+    require_real_directory(directory)?;
+    let shard_bytes = derive_shard_bytes(inventory.document())?;
+    let mut by_shard = BTreeMap::<&str, Vec<(&str, &TensorRecord)>>::new();
+    for (name, record) in inventory.document() {
+        by_shard
+            .entry(record.shard.as_str())
+            .or_default()
+            .push((name.as_str(), record));
+    }
+    let shards: Vec<_> = by_shard.into_iter().collect();
+    let revision = inventory.source().revision;
+    let cursor = AtomicUsize::new(0);
+    let failure = Mutex::new(None::<DeltafinError>);
+    thread::scope(|scope| {
+        for _ in 0..workers.clamp(1, MAX_PARALLEL_TRANSFERS).min(shards.len()) {
+            scope.spawn(|| {
+                loop {
+                    let index = cursor.fetch_add(1, Ordering::AcqRel);
+                    let Some((shard, records)) = shards.get(index) else {
+                        break;
+                    };
+                    let result = verify_local_shard(
+                        directory,
+                        shard,
+                        shard_bytes[*shard],
+                        records,
+                        revision,
+                    );
+                    if let Err(error) = result {
+                        let mut slot = failure.lock().unwrap_or_else(|poison| poison.into_inner());
+                        slot.get_or_insert(error);
+                        cursor.store(shards.len(), Ordering::Release);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    match failure
+        .into_inner()
+        .unwrap_or_else(|poison| poison.into_inner())
+    {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn verify_local_shard(
+    directory: &Path,
+    shard: &str,
+    bytes: u64,
+    records: &[(&str, &TensorRecord)],
+    revision: &str,
+) -> Result<()> {
+    let receipt = directory
+        .join(".cache")
+        .join("huggingface")
+        .join("download")
+        .join(format!("{shard}.metadata"));
+    match fs::read_to_string(&receipt) {
+        Ok(text) => {
+            if text.lines().next().map(str::trim) != Some(revision) {
+                return Err(DeltafinError::new(format!(
+                    "{} was downloaded from a revision other than the pinned {revision}",
+                    receipt.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("read download receipt", &receipt, error)),
+    }
+    let path = directory.join(shard);
+    let mut file = open_exact_regular(&path, bytes).map_err(|_| {
+        DeltafinError::new(format!(
+            "local shard {} is missing or is not exactly {bytes} bytes",
+            path.display()
+        ))
+    })?;
+    let hlen = records[0].1.hlen;
+    let mut prefix = [0_u8; 8];
+    file.read_exact(&mut prefix)
+        .map_err(|error| io_error("read local shard header length", &path, error))?;
+    if u64::from_le_bytes(prefix) != hlen {
+        return Err(DeltafinError::new(format!(
+            "local shard {} has a header length other than the pinned {hlen}",
+            path.display()
+        )));
+    }
+    let mut header = vec![0_u8; usize::try_from(hlen).map_err(|_| {
+        DeltafinError::new("pinned shard header length does not fit in memory")
+    })?];
+    file.read_exact(&mut header)
+        .map_err(|error| io_error("read local shard header", &path, error))?;
+    let parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)
+        .map_err(|error| {
+            DeltafinError::new(format!(
+                "local shard {} header is not a JSON object: {error}",
+                path.display()
+            ))
+        })?;
+    let tensors = parsed.len() - usize::from(parsed.contains_key("__metadata__"));
+    if tensors != records.len() {
+        return Err(DeltafinError::new(format!(
+            "local shard {} holds {tensors} tensors; the pinned inventory has {}",
+            path.display(),
+            records.len()
+        )));
+    }
+    for (name, record) in records {
+        let entry = parsed.get(*name).ok_or_else(|| {
+            DeltafinError::new(format!(
+                "local shard {} lacks pinned tensor {name}",
+                path.display()
+            ))
+        })?;
+        let matches = entry.get("dtype").and_then(|value| value.as_str())
+            == Some(record.dtype.as_str())
+            && entry
+                .get("shape")
+                .and_then(|value| value.as_array())
+                .is_some_and(|shape| {
+                    shape.len() == record.shape.len()
+                        && shape
+                            .iter()
+                            .zip(&record.shape)
+                            .all(|(value, expected)| value.as_u64() == Some(*expected))
+                })
+            && entry
+                .get("data_offsets")
+                .and_then(|value| value.as_array())
+                .is_some_and(|offsets| {
+                    offsets.len() == 2
+                        && offsets[0].as_u64() == Some(record.offsets[0])
+                        && offsets[1].as_u64() == Some(record.offsets[1])
+                });
+        if !matches {
+            return Err(DeltafinError::new(format!(
+                "local shard {} describes {name} differently from the pinned inventory",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Serves the exact byte ranges the HTTPS transport would, from local shards.
+struct LocalShardTransport {
+    directory: PathBuf,
+}
+
+impl Transport for LocalShardTransport {
+    fn transfer(
+        &mut self,
+        request: &Request,
+        target: &mut dyn std::io::Write,
+        maximum: u64,
+    ) -> Result<ResponseMeta> {
+        let name = local_shard_name(&request.url)?;
+        let path = self.directory.join(&name);
+        let range = request
+            .range
+            .as_ref()
+            .ok_or_else(|| DeltafinError::new("local weight transfer requires a byte range"))?;
+        let start = range.start;
+        let end = range
+            .end
+            .ok_or_else(|| DeltafinError::new("local weight transfer requires a closed range"))?;
+        let mut file = Open::new()
+            .read(true)
+            .no_follow()
+            .open(&path)
+            .map_err(|error| io_error("open local shard", &path, error))?;
+        let total = sys_fs::fstat(&file)
+            .map_err(|error| io_error("stat local shard", &path, error))?
+            .len();
+        if end < start || end >= total || end - start + 1 > maximum {
+            return Err(DeltafinError::new(format!(
+                "range {start}-{end} is outside local shard {} ({total} bytes)",
+                path.display()
+            )));
+        }
+        let count = end - start + 1;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|error| io_error("seek local shard", &path, error))?;
+        let copied = std::io::copy(&mut Read::by_ref(&mut file).take(count), target)
+            .map_err(|error| io_error("copy local shard range", &path, error))?;
+        let mut headers = BTreeMap::new();
+        headers.insert("content-length".to_owned(), copied.to_string());
+        headers.insert(
+            "content-range".to_owned(),
+            format!("bytes {start}-{end}/{total}"),
+        );
+        Ok(ResponseMeta {
+            status: 206,
+            headers,
+            bytes: copied,
+        })
+    }
+}
+
+/// Map a planned shard URL to its canonical file name, refusing anything
+/// that is not exactly one of the 96 pinned shard names.
+fn local_shard_name(url: &str) -> Result<String> {
+    let path = url.split('?').next().unwrap_or_default();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let canonical = k3_source::shard_name(shard_number(name)?)?;
+    if canonical != name {
+        return Err(DeltafinError::new(format!("invalid shard name {name:?}")));
+    }
+    Ok(canonical)
+}
+
 impl WeightFetchPlan {
     /// Inspect resumable objects without following links and calculate the
     /// peak additional storage required to complete this exact plan.
@@ -2059,6 +2304,57 @@ mod tests {
         symlink(&root.0, &link).unwrap();
         assert!(available_disk_bytes(&link).is_err());
         fs::remove_file(link).unwrap();
+    }
+
+    #[test]
+    fn local_transport_serves_exact_validated_ranges_of_pinned_shard_names_only() {
+        let root = TestRoot::new();
+        let name = k3_source::shard_name(7).unwrap();
+        let body: Vec<u8> = (0..=255).collect();
+        fs::write(root.0.join(&name), &body).unwrap();
+        let mut transport = LocalShardTransport {
+            directory: root.0.clone(),
+        };
+        let request = |url: String, start, end| Request {
+            url,
+            range: Some(ByteRange {
+                start,
+                end: Some(end),
+            }),
+            user_agent: USER_AGENT,
+            timeout: TimeoutPolicy::LargePayload,
+        };
+        let url = k3_source::shard_url("https://example.invalid/r/", 7).unwrap();
+        let mut target = Vec::new();
+        let meta = transport
+            .transfer(&request(url.clone(), 10, 19), &mut target, 10)
+            .unwrap();
+        assert_eq!(target, body[10..20]);
+        validate_range_response(&meta, 10, 19, 256).unwrap();
+        assert!(validate_range_response(&meta, 10, 19, 257).is_err());
+
+        let mut target = Vec::new();
+        assert!(
+            transport
+                .transfer(&request(url.clone(), 250, 256), &mut target, 7)
+                .is_err()
+        );
+        assert!(
+            transport
+                .transfer(&request(url, 0, 19), &mut target, 10)
+                .is_err()
+        );
+        for url in [
+            "https://example.invalid/r/model-7-of-000096.safetensors",
+            "https://example.invalid/r/..%2Fmodel-00007-of-000096.safetensors",
+            "https://example.invalid/r/model-00097-of-000096.safetensors",
+        ] {
+            assert!(local_shard_name(url).is_err(), "{url}");
+        }
+        assert_eq!(
+            local_shard_name(&k3_source::shard_url("https://h/p/", 7).unwrap()).unwrap(),
+            name
+        );
     }
 
     #[test]

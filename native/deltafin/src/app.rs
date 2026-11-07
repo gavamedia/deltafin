@@ -857,13 +857,31 @@ fn run_fetch_weights(arguments: FetchWeightsArgs) -> Result<()> {
     };
     let plan = make_weight_plan(&root, &inventory, &arguments, selection, limits)?;
     print_weight_plan(&root, &plan);
+    if let Some(source) = arguments.from_local.as_deref() {
+        println!(
+            "source: local shards in {} (headers are checked against the pinned inventory)",
+            source.display()
+        );
+    }
     if arguments.dry_run {
+        if let Some(source) = arguments.from_local.as_deref() {
+            crate::weight_fetch::verify_local_shards(&inventory, source, limits.workers)?;
+            println!(
+                "local shards match the pinned {} inventory",
+                inventory.source().label
+            );
+        }
         println!("dry run: no directories, files, or network requests were created");
         return Ok(());
     }
 
     let progress = CliWeightProgress::default();
-    let completed = crate::weight_fetch::execute(&plan, &progress)?;
+    let completed = match arguments.from_local.as_deref() {
+        Some(source) => {
+            crate::weight_fetch::execute_from_local(&plan, &inventory, source, &progress)?
+        }
+        None => crate::weight_fetch::execute(&plan, &progress)?,
+    };
     let verification = make_weight_plan(&root, &inventory, &arguments, selection, limits)?;
     if verification.dry_run.resident_files_missing != 0
         || verification.dry_run.expert_files_missing != 0

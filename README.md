@@ -99,6 +99,16 @@ Add `--target k3.1` to install [Kimi K3.1 Pro](https://huggingface.co/moonshotai
 ./target/release/deltafin setup --full --target k3.1
 ```
 
+If you already have the checkpoint locally (for example from `hf download moonshotai/Kimi-K3.1-Pro --revision d9e99b0792a5e93b78ea9bea62a68167e36ddd9e --local-dir <DIR>`), install the metadata and then convert from disk instead of downloading 1.56 TB again:
+
+```bash
+./target/release/deltafin setup-k3 --meta-only --target k3.1
+./target/release/deltafin fetch-weights --from-local <DIR>
+./target/release/deltafin convert-spine-int8
+```
+
+`--from-local` first checks every shard's size and Safetensors header against the pinned inventory, and refuses a Hugging Face download receipt that names another revision. It works for K3 as well.
+
 K3.1 keeps every K3 tensor's name and shape. Its 24 full-attention layers become *Gated DSA*: a sparse indexer picks the 2,048 highest-scoring earlier positions for each query. While a context holds at most 2,048 tokens, that selection is every position, so Deltafin's dense MLA computes K3.1 exactly. vLLM's K3.1 path also attends densely in that range. Deltafin does not implement the indexer yet, so a K3.1 context (prompt plus generated tokens) is limited to **2,048 tokens**, and longer requests are refused rather than approximated. One model root holds one target; use a separate `--model-root` to keep both. The bundled DSpark draft was trained on K3: it still never changes K3.1's output, but it may be accepted less often.
 
 #### Default DSpark (and optional Qwen)
