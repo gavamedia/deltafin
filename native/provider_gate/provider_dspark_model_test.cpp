@@ -279,11 +279,36 @@ void test_cache_backbone_and_scored_prefix() {
 
 }  // namespace
 
+// A prefill chunk is wider than the seven-row query block. Appending it in
+// one call must equal appending the same rows one at a time.
+void test_prefill_chunk_wider_than_query_block() {
+  const DSparkShape shape = DSparkShape::small_canary();
+  const at::Tensor chunk = bf16({9, shape.target_context_width()}, 131);
+  const at::Tensor positions =
+      at::arange(9, at::TensorOptions().dtype(at::kLong));
+  DSparkModel wide(shape, make_weights(shape), make_target_io(shape));
+  wide.append_target_context(chunk, positions);
+  DSparkModel rows(shape, make_weights(shape), make_target_io(shape));
+  for (std::int64_t row = 0; row < 9; ++row) {
+    rows.append_target_context(chunk.narrow(0, row, 1).contiguous(),
+                               positions.narrow(0, row, 1).contiguous());
+  }
+  if (wide.cache().length() != 9 || rows.cache().length() != 9) {
+    throw std::runtime_error("nine-row prefill chunk was not appended");
+  }
+  const auto wide_snapshot = wide.cache().snapshot();
+  const auto row_snapshot = rows.cache().snapshot();
+  require_close(wide_snapshot.context(0).positional.narrow(0, 0, 9),
+                row_snapshot.context(0).positional.narrow(0, 0, 9),
+                "wide prefill rotary rows", 0.0);
+}
+
 int main() {
   try {
     const c10::InferenceMode inference_guard;
     test_weight_roster_and_target_helpers();
     test_cache_backbone_and_scored_prefix();
+    test_prefill_chunk_wider_than_query_block();
     std::cout << "provider_dspark_model.synthetic=PASS\n";
     std::cout << "provider_dspark_model.query_rows=7\n";
     std::cout << "provider_dspark_model.authority=PROPOSAL_ONLY\n";

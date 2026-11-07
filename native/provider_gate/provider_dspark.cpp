@@ -355,10 +355,12 @@ at::Tensor dspark_apply_yarn_rotary_bf16(const at::Tensor& value,
   shape.validate();
   if (!value.defined() || value.scalar_type() != at::kBFloat16 ||
       !value.is_contiguous() || value.dim() < 2 || value.device().is_meta() ||
-      value.size(0) < 1 || value.size(0) > kMaximumDraftRows ||
+      value.size(0) < 1 || value.size(0) > shape.max_position ||
       value.size(-1) != shape.qk_rope_head_dim) {
+    // Query blocks have at most seven rows, but target-context appends carry
+    // a whole prefill chunk; positions are bounded by validate_positions.
     throw std::invalid_argument(
-        "DSpark rotary input must be contiguous BF16 [1..7,...,rope]");
+        "DSpark rotary input must be contiguous BF16 [1..max_position,...,rope]");
   }
   validate_positions(positions, value.device(), value.size(0), shape);
   const at::Tensor inverse =

@@ -3777,6 +3777,9 @@ impl NativeTargetEngine {
                 .then(|| {
                     self.dspark
                         .begin_request(prompt, target_cache, reusable_target)
+                        .map_err(|error| {
+                            eprintln!("[native] DSpark sits out this request: {error}");
+                        })
                         .ok()
                 })
                 .flatten();
@@ -3902,6 +3905,7 @@ impl NativeTargetEngine {
                 interrupted_after_prefill || interrupt.requested(),
             );
             let mut decode_step = 0_u64;
+            let mut dspark_error_reported = false;
             let mut qwen_policy = QwenRequestPolicy::new(
                 qwen_allowed_for_request(allow_dspark) && self.qwen.is_available(),
                 self.speculative_max_drafts,
@@ -3932,6 +3936,12 @@ impl NativeTargetEngine {
                     dspark_lease.as_ref().and_then(|lease| {
                         self.dspark
                             .propose(lease, pending_token, u8::try_from(draft_budget.min(7)).ok())
+                            .map_err(|error| {
+                                if !dspark_error_reported {
+                                    dspark_error_reported = true;
+                                    eprintln!("[native] DSpark proposal failed: {error}");
+                                }
+                            })
                             .ok()
                             .flatten()
                     })
