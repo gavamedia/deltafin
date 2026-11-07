@@ -9461,7 +9461,9 @@ mod tests {
                 .unwrap(),
             Device::Cpu
         );
-        if !cfg!(target_os = "linux") {
+        // CUDA kernels are built only for Linux and Windows; macOS never
+        // links them.
+        if cfg!(target_os = "macos") {
             assert!(!inventory.cuda_moe_compiled);
             assert!(!inventory.cuda_exact_bf16_compiled);
         }

@@ -116,7 +116,7 @@ int main() {
     create.abi_version = DELTAFIN_PROVIDER_ABI_VERSION;
     create.session = session_report.session;
     create.flags = DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1;
-    create.tensor_count = descriptors.size();
+    create.tensor_count = static_cast<std::uint32_t>(descriptors.size());
     create.tensors = descriptors.data();
     create.synthetic_head_f32 = head.data();
     create.synthetic_head_elements = head.size();
@@ -169,7 +169,7 @@ int main() {
         descriptors.begin(), descriptors.end());
     extra.push_back(descriptors.front());
     create.tensors = extra.data();
-    create.tensor_count = extra.size();
+    create.tensor_count = static_cast<std::uint32_t>(extra.size());
     rejected = {};
     rejected.struct_size = sizeof(rejected);
     if (deltafin_provider_dspark_create_v1(
@@ -179,7 +179,7 @@ int main() {
     }
 
     create.tensors = descriptors.data();
-    create.tensor_count = descriptors.size() - 1;
+    create.tensor_count = static_cast<std::uint32_t>(descriptors.size() - 1);
     rejected = {};
     rejected.struct_size = sizeof(rejected);
     if (deltafin_provider_dspark_create_v1(
@@ -187,7 +187,7 @@ int main() {
         rejected.model != 0) {
       throw std::runtime_error("missing DSpark roster did not fail closed");
     }
-    create.tensor_count = descriptors.size();
+    create.tensor_count = static_cast<std::uint32_t>(descriptors.size());
     DeltafinProviderDSparkReportV1 model = {};
     model.struct_size = sizeof(model);
     require_ok(deltafin_provider_dspark_create_v1(
