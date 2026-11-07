@@ -21,7 +21,7 @@ pub(crate) enum NativeDraftSnapshot {
 impl NativeDraftBackend {
     pub(crate) const fn capture(&self) -> ProposalCapture {
         match self {
-            Self::DSpark(_) => ProposalCapture::DSpark,
+            Self::DSpark(backend) => backend.capture(),
             Self::Eagle3(_) => ProposalCapture::Eagle3,
         }
     }

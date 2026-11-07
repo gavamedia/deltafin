@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -23,9 +25,21 @@
 #endif
 
 #if defined(DELTAFIN_HAVE_CUDA_PROVIDER_V1)
+#include <ATen/Context.h>
+#include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime_api.h>
+#if defined(_WIN32)
+#include <malloc.h>
+#else
+#include <cstdlib>
+#endif
+// Force an import of torch_cuda.dll (see the spine source for why).
+decltype(&at::cuda::getCurrentDeviceProperties) k3_torch_cuda_anchor_moe =
+    &at::cuda::getCurrentDeviceProperties;
 #endif
 
 #if defined(DELTAFIN_HAVE_CUDA_MOE_V1)
@@ -50,6 +64,85 @@ int k3_cuda_moe_launch(const std::uint8_t* expert_span, const float* x,
 #endif
 
 namespace deltafin::provider_internal {
+
+#if defined(DELTAFIN_HAVE_CUDA_PROVIDER_V1)
+std::atomic<bool> g_cuda_spine_pinned{false};
+std::atomic<bool> g_cuda_expert_pinned{false};
+
+// Page-locked host memory for the storage arena. A pageable source forces CUDA
+// to stage every H2D copy through an internal pinned buffer (~8 GB/s); a pinned
+// source is a direct DMA (~36 GB/s measured on the dev box). The arena needs
+// its own alignment, so the allocation is aligned first and then registered.
+void* cuda_alloc_pinned(std::size_t alignment, std::size_t bytes,
+                        std::uint32_t kind) {
+  if (bytes == 0) {
+    return nullptr;
+  }
+  if (alignment < alignof(void*)) {
+    alignment = alignof(void*);
+  }
+#if defined(_WIN32)
+  void* pointer = _aligned_malloc(bytes, alignment);
+#else
+  void* pointer = nullptr;
+  if (posix_memalign(&pointer, alignment, bytes) != 0) {
+    pointer = nullptr;
+  }
+#endif
+  if (pointer == nullptr) {
+    return nullptr;
+  }
+  if (cudaHostRegister(pointer, bytes, cudaHostRegisterDefault) !=
+      cudaSuccess) {
+#if defined(_WIN32)
+    _aligned_free(pointer);
+#else
+    std::free(pointer);
+#endif
+    return nullptr;
+  }
+  if (kind == 1) {
+    g_cuda_expert_pinned.store(true, std::memory_order_relaxed);
+  } else {
+    g_cuda_spine_pinned.store(true, std::memory_order_relaxed);
+  }
+  return pointer;
+}
+
+void cuda_free_pinned(void* pointer) noexcept {
+  if (pointer == nullptr) {
+    return;
+  }
+  static_cast<void>(cudaHostUnregister(pointer));
+#if defined(_WIN32)
+  _aligned_free(pointer);
+#else
+  std::free(pointer);
+#endif
+}
+
+bool cuda_pinned_available() noexcept { return true; }
+
+bool cuda_spine_arena_pinned() noexcept {
+  return g_cuda_spine_pinned.load(std::memory_order_relaxed);
+}
+
+bool cuda_expert_arena_pinned() noexcept {
+  return g_cuda_expert_pinned.load(std::memory_order_relaxed);
+}
+#else
+bool cuda_pinned_available() noexcept { return false; }
+
+bool cuda_spine_arena_pinned() noexcept { return false; }
+
+bool cuda_expert_arena_pinned() noexcept { return false; }
+
+void* cuda_alloc_pinned(std::size_t, std::size_t, std::uint32_t) {
+  return nullptr;
+}
+
+void cuda_free_pinned(void*) noexcept {}
+#endif
 
 namespace {
 
@@ -761,6 +854,24 @@ struct CudaMoeExpertCache::Impl {
       throw std::invalid_argument(
           "CUDA expert source does not have the exact raw-v1 span");
     }
+    const auto stream = c10::cuda::getCurrentCUDAStream(device.index());
+    if (cuda_expert_arena_pinned()) {
+      // The reader arena is page-locked, so the DMA can read straight from it:
+      // no host memcpy and no alternating staging slab.
+      at::Tensor uploaded = at::empty(
+          {kCudaExpertSpan},
+          at::TensorOptions().dtype(at::kByte).device(device));
+      auto ready = std::make_shared<CudaReadyEvent>();
+      const cudaError_t status = cudaMemcpyAsync(
+          uploaded.data_ptr<std::uint8_t>(), source, source_bytes,
+          cudaMemcpyHostToDevice, stream.stream());
+      if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("CUDA expert DMA failed: ") +
+                                 cudaGetErrorString(status));
+      }
+      ready->record(stream);
+      return Resident{std::move(uploaded), std::move(ready)};
+    }
     // Two pinned slabs alternate so this host memcpy overlaps the previous
     // expert's still-running DMA instead of serializing every miss behind
     // it. Each slab still waits for its own prior DMA before reuse: host
@@ -785,7 +896,6 @@ struct CudaMoeExpertCache::Impl {
       }
     }
     std::memcpy(pinned.data_ptr<std::uint8_t>(), source, source_bytes);
-    const auto stream = c10::cuda::getCurrentCUDAStream(device.index());
     auto ready = std::make_shared<CudaReadyEvent>();
     at::Tensor uploaded = at::empty(
         {kCudaExpertSpan},
@@ -826,8 +936,7 @@ struct CudaMoeExpertCache::Impl {
 
   Resident planned_resident(
       Plan& plan, const std::uint16_t expert,
-      const std::span<const std::uint16_t> missing_ids,
-      const std::span<const std::uint8_t> missing_bytes) {
+      const CanonicalExpertPositionTileT1& missing) {
     const auto hit_found = std::find_if(
         plan.hits.begin(), plan.hits.end(), [expert](const Entry& entry) {
           return entry.expert == expert;
@@ -840,7 +949,14 @@ struct CudaMoeExpertCache::Impl {
       throw std::invalid_argument(
           "CUDA execution requested an expert outside its residency plan");
     }
-    const std::uint8_t* source = source_for(expert, missing_ids, missing_bytes);
+    const auto found = std::lower_bound(
+        missing.expert_ids.begin(), missing.expert_ids.end(), expert);
+    if (found == missing.expert_ids.end() || *found != expert) {
+      throw std::invalid_argument(
+          "CUDA expert tile is missing a routed expert");
+    }
+    const std::uint8_t* source = canonical_tile_expert_source(
+        missing, static_cast<std::size_t>(found - missing.expert_ids.begin()));
     return resident(plan.layer_index, expert, source,
                     static_cast<std::size_t>(kCudaExpertSpan));
   }
@@ -1049,8 +1165,12 @@ at::Tensor CudaMoeExpertCache::execute_positions_plan_t1(
                   missing_experts.expert_ids.end()) ||
       missing_experts.expert_ids.size() != expected_missing.size() ||
       expected_bytes > std::numeric_limits<std::size_t>::max() ||
-      missing_experts.expert_major_bytes.size() !=
-          static_cast<std::size_t>(expected_bytes)) {
+      (missing_experts.expert_span_pointers.empty()
+           ? missing_experts.expert_major_bytes.size() !=
+                 static_cast<std::size_t>(expected_bytes)
+           : !missing_experts.expert_major_bytes.empty() ||
+                 missing_experts.expert_span_pointers.size() !=
+                     expected_missing.size())) {
     throw std::invalid_argument(
         "CUDA planned execution misses do not match its pinned residency snapshot");
   }
@@ -1118,9 +1238,8 @@ at::Tensor CudaMoeExpertCache::execute_positions_plan_t1(
         throw std::logic_error(
             "validated CUDA residency plan lost a routed expert");
       }
-      const Impl::Resident resident = impl_->planned_resident(
-          plan, expert, missing_experts.expert_ids,
-          missing_experts.expert_major_bytes);
+      const Impl::Resident resident =
+          impl_->planned_resident(plan, expert, missing_experts);
       resident.ready->wait(stream);
       const at::Tensor tokens = owned_cpu_tensor(
           token_indices,
@@ -1371,6 +1490,10 @@ CudaProviderMemorySnapshot cuda_provider_memory_snapshot(
     throw std::invalid_argument(
         "CUDA memory snapshot requires an indexed CUDA device");
   }
+  // The allocator's per-device table is only sized by the lazy CUDA init that a
+  // tensor operation triggers. A snapshot can be the first CUDA touch of a run,
+  // so force that init before querying the allocator's stats.
+  at::globalContext().lazyInitDevice(at::kCUDA);
   const c10::cuda::CUDAGuard guard(device);
   if (trim_unused) {
     // The caller proves that its provider session is between transactions.
@@ -1421,6 +1544,143 @@ CudaProviderMemorySnapshot cuda_provider_memory_snapshot(
         "CUDA allocator trimming is unavailable in this provider build");
   }
   return {};
+}
+
+#endif
+
+#if defined(DELTAFIN_HAVE_CUDA_PROVIDER_V1)
+
+// Four 256 MiB bursts per source, timed on the host between two stream
+// synchronizes: a pinned burst takes ~7 ms at 36 GB/s, so the synchronize
+// around it hardly matters, and host timing also brackets the pageable copy,
+// which the driver stages synchronously. The whole probe takes well under a
+// second, so every start can afford it.
+CudaLinkProbe cuda_probe_host_to_device(const at::Device& device) {
+  if (!device.is_cuda() || !device.has_index()) {
+    throw std::invalid_argument(
+        "CUDA link probe requires an indexed CUDA device");
+  }
+  constexpr std::size_t kBurstBytes = std::size_t{256} << 20;
+  constexpr std::uint32_t kBursts = 4;
+  at::globalContext().lazyInitDevice(at::kCUDA);
+  const c10::cuda::CUDAGuard guard(device);
+  CudaLinkProbe result;
+  result.burst_bytes = kBurstBytes;
+  result.bursts = kBursts;
+  void* target = nullptr;
+  if (cudaMalloc(&target, kBurstBytes) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return result;
+  }
+  cudaStream_t stream = nullptr;
+  if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) !=
+      cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    cudaFree(target);
+    return result;
+  }
+  // The fastest of the bursts after one untimed warm-up copy (context up,
+  // copy engine primed, pages faulted in); zero when any copy fails.
+  const auto fastest = [&](const void* source) -> double {
+    if (cudaMemcpyAsync(target, source, kBurstBytes, cudaMemcpyHostToDevice,
+                        stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return 0.0;
+    }
+    double best = 0.0;
+    for (std::uint32_t burst = 0; burst < kBursts; ++burst) {
+      const auto start = std::chrono::steady_clock::now();
+      if (cudaMemcpyAsync(target, source, kBurstBytes, cudaMemcpyHostToDevice,
+                          stream) != cudaSuccess ||
+          cudaStreamSynchronize(stream) != cudaSuccess) {
+        static_cast<void>(cudaGetLastError());
+        return 0.0;
+      }
+      const std::chrono::duration<double> elapsed =
+          std::chrono::steady_clock::now() - start;
+      if (elapsed.count() > 0.0) {
+        best = std::max(best, static_cast<double>(kBurstBytes) / elapsed.count());
+      }
+    }
+    return best;
+  };
+  void* pinned = nullptr;
+  if (cudaMallocHost(&pinned, kBurstBytes) == cudaSuccess) {
+    std::memset(pinned, 0x5a, kBurstBytes);
+    result.pinned_bytes_per_second = fastest(pinned);
+    cudaFreeHost(pinned);
+  } else {
+    static_cast<void>(cudaGetLastError());
+  }
+  {
+    std::vector<std::uint8_t> pageable(kBurstBytes, std::uint8_t{0x5a});
+    result.pageable_bytes_per_second = fastest(pageable.data());
+  }
+  cudaStreamDestroy(stream);
+  cudaFree(target);
+  return result;
+}
+
+namespace {
+
+class SideStreamCopier final : public CudaCopyStream {
+ public:
+  explicit SideStreamCopier(const at::Device& device)
+      : device_(device),
+        side_(c10::cuda::getStreamFromPool(false, device.index())) {
+    const c10::cuda::CUDAGuard guard(device);
+    if (cudaEventCreateWithFlags(&queued_, cudaEventDisableTiming) !=
+        cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      throw std::runtime_error("cudaEventCreateWithFlags failed");
+    }
+  }
+
+  ~SideStreamCopier() override { cudaEventDestroy(queued_); }
+
+  SideStreamCopier(const SideStreamCopier&) = delete;
+  SideStreamCopier& operator=(const SideStreamCopier&) = delete;
+
+  void copy_blocking(at::Tensor& target, const at::Tensor& source) override {
+    const c10::cuda::CUDAGuard device_guard(device_);
+    const auto current = c10::cuda::getCurrentCUDAStream(device_.index());
+    if (cudaEventRecord(queued_, current.stream()) != cudaSuccess ||
+        cudaStreamWaitEvent(side_.stream(), queued_, 0) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      throw std::runtime_error("ordering a side-stream copy after the compute stream failed");
+    }
+    const c10::cuda::CUDAStreamGuard stream_guard(side_);
+    // A blocking copy synchronizes the side stream before returning.
+    target.copy_(source, false);
+  }
+
+ private:
+  at::Device device_;
+  c10::cuda::CUDAStream side_;
+  cudaEvent_t queued_ = nullptr;
+};
+
+}  // namespace
+
+std::unique_ptr<CudaCopyStream> cuda_copy_stream(const at::Device& device) {
+  if (!device.is_cuda() || !device.has_index()) {
+    throw std::invalid_argument("a CUDA copy stream requires an indexed CUDA device");
+  }
+  return std::make_unique<SideStreamCopier>(device);
+}
+
+#else
+
+CudaLinkProbe cuda_probe_host_to_device(const at::Device& device) {
+  if (!device.is_cuda()) {
+    throw std::invalid_argument("CUDA link probe requires a CUDA device");
+  }
+  throw std::runtime_error("the CUDA link probe is unavailable in this provider build");
+}
+
+std::unique_ptr<CudaCopyStream> cuda_copy_stream(const at::Device&) {
+  throw std::runtime_error("CUDA copy streams are unavailable in this provider build");
 }
 
 #endif

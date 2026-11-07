@@ -190,6 +190,17 @@ DSparkShape DSparkShape::k3() {
   };
 }
 
+DSparkShape DSparkShape::k31() {
+  DSparkShape shape = k3();
+  shape.num_heads = 96;
+  shape.markov_rank = 512;
+  shape.mask_token_id = 163839;
+  shape.rope_theta = 1000000.0;
+  shape.rope_mscale_all_dim = 0.0;
+  shape.causal_query_block = true;
+  return shape;
+}
+
 DSparkShape DSparkShape::small_canary() {
   return DSparkShape{
       .hidden_size = 8,
@@ -242,7 +253,10 @@ void DSparkShape::validate() const {
   require_finite_positive(rope_beta_fast, "rotary beta-fast");
   require_finite_positive(rope_beta_slow, "rotary beta-slow");
   require_finite_positive(rope_mscale, "rotary mscale");
-  require_finite_positive(rope_mscale_all_dim, "rotary all-dimension mscale");
+  if (!std::isfinite(rope_mscale_all_dim) || rope_mscale_all_dim < 0.0) {
+    throw std::invalid_argument(
+        "DSpark rotary all-dimension mscale must be finite and non-negative");
+  }
   if (qk_nope_head_dim >
       std::numeric_limits<std::int64_t>::max() - qk_rope_head_dim) {
     throw std::invalid_argument("DSpark query head width overflows int64");
@@ -277,7 +291,35 @@ bool DSparkShape::is_exact_k3() const {
          rope_beta_fast == kK3RopeBetaFast &&
          rope_beta_slow == kK3RopeBetaSlow &&
          rope_mscale == kK3RopeMscale &&
-         rope_mscale_all_dim == kK3RopeMscaleAllDim;
+         rope_mscale_all_dim == kK3RopeMscaleAllDim && !causal_query_block;
+}
+
+bool DSparkShape::is_exact_k31() const {
+  const DSparkShape exact = k31();
+  return hidden_size == exact.hidden_size &&
+         intermediate_size == exact.intermediate_size &&
+         num_heads == exact.num_heads && q_lora_rank == exact.q_lora_rank &&
+         kv_lora_rank == exact.kv_lora_rank &&
+         qk_nope_head_dim == exact.qk_nope_head_dim &&
+         qk_rope_head_dim == exact.qk_rope_head_dim &&
+         value_head_dim == exact.value_head_dim &&
+         max_position == exact.max_position &&
+         vocabulary_size == exact.vocabulary_size &&
+         target_hidden_size == exact.target_hidden_size &&
+         markov_rank == exact.markov_rank &&
+         mask_token_id == exact.mask_token_id &&
+         rms_epsilon == exact.rms_epsilon && rope_theta == exact.rope_theta &&
+         rope_factor == exact.rope_factor &&
+         rope_original_max_position == exact.rope_original_max_position &&
+         rope_beta_fast == exact.rope_beta_fast &&
+         rope_beta_slow == exact.rope_beta_slow &&
+         rope_mscale == exact.rope_mscale &&
+         rope_mscale_all_dim == exact.rope_mscale_all_dim &&
+         causal_query_block == exact.causal_query_block;
+}
+
+bool DSparkShape::is_exact_production() const {
+  return is_exact_k3() || is_exact_k31();
 }
 
 std::int64_t DSparkShape::query_head_dim() const {
@@ -355,10 +397,12 @@ at::Tensor dspark_apply_yarn_rotary_bf16(const at::Tensor& value,
   shape.validate();
   if (!value.defined() || value.scalar_type() != at::kBFloat16 ||
       !value.is_contiguous() || value.dim() < 2 || value.device().is_meta() ||
-      value.size(0) < 1 || value.size(0) > kMaximumDraftRows ||
+      value.size(0) < 1 || value.size(0) > shape.max_position ||
       value.size(-1) != shape.qk_rope_head_dim) {
+    // Query blocks have at most seven rows, but target-context appends carry
+    // a whole prefill chunk; positions are bounded by validate_positions.
     throw std::invalid_argument(
-        "DSpark rotary input must be contiguous BF16 [1..7,...,rope]");
+        "DSpark rotary input must be contiguous BF16 [1..max_position,...,rope]");
   }
   validate_positions(positions, value.device(), value.size(0), shape);
   const at::Tensor inverse =
@@ -454,9 +498,21 @@ DSparkMlaOutput run_dspark_mla(const at::Tensor& hidden,
   const double attention_scale =
       std::pow(static_cast<double>(query_head_dim), -0.5) *
       std::pow(yarn_mscale(shape.rope_factor, shape.rope_mscale_all_dim), 2.0);
+  at::Tensor logits = scores.to(at::kFloat) * attention_scale;
+  if (shape.causal_query_block) {
+    // Query row q sits at key index context+q; it must not see later rows.
+    const std::int64_t context_rows = context.latent.size(0);
+    const auto index_options =
+        at::TensorOptions().dtype(at::kLong).device(hidden.device());
+    const at::Tensor key_index =
+        at::arange(context_rows + query_rows, index_options).unsqueeze(0);
+    const at::Tensor query_index =
+        at::arange(query_rows, index_options).unsqueeze(1) + context_rows;
+    logits = logits.masked_fill((key_index > query_index).unsqueeze(0),
+                                -std::numeric_limits<float>::infinity());
+  }
   const at::Tensor probabilities =
-      at::softmax(scores.to(at::kFloat) * attention_scale, -1, at::kFloat)
-          .to(at::kBFloat16);
+      at::softmax(logits, -1, at::kFloat).to(at::kBFloat16);
   const at::Tensor latent_output =
       at::einsum("hqk,kl->qhl", {probabilities, all_latent});
   const at::Tensor value_output =

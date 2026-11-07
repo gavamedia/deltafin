@@ -333,12 +333,68 @@ void test_mlp_mla_and_decoder() {
 
 }  // namespace
 
+void test_k31_geometry_and_causal_query_block() {
+  const DSparkShape k31 = DSparkShape::k31();
+  k31.validate();
+  if (!k31.is_exact_k31() || k31.is_exact_k3() || !k31.is_exact_production() ||
+      DSparkShape::k3().is_exact_k31() || k31.num_heads != 96 ||
+      k31.markov_rank != 512 || k31.mask_token_id != 163839 ||
+      k31.rope_theta != 1000000.0 || k31.rope_mscale_all_dim != 0.0 ||
+      !k31.causal_query_block || k31.query_head_dim() != 192) {
+    throw std::runtime_error("exact K3.1 DSpark geometry is wrong");
+  }
+  if (DSparkShape::small_canary().is_exact_production()) {
+    throw std::runtime_error("canary geometry claims a production draft");
+  }
+
+  DSparkShape causal = DSparkShape::small_canary();
+  causal.causal_query_block = true;
+  const DSparkMlaWeights attention = mla_weights(causal);
+  const at::Tensor hidden = deterministic_bf16({3, causal.hidden_size}, 21);
+  const at::Tensor positions =
+      at::tensor({2, 3, 4}, at::TensorOptions().dtype(at::kLong));
+  const DSparkLatentContext context{
+      .latent = deterministic_bf16({2, causal.kv_lora_rank}, 22),
+      .positional = deterministic_bf16({2, causal.qk_rope_head_dim}, 23),
+  };
+  const at::Tensor full =
+      run_dspark_mla(hidden, positions, context, attention, causal).hidden;
+  // A causal row must equal the same row computed without any later rows.
+  for (std::int64_t rows = 1; rows <= 3; ++rows) {
+    const at::Tensor prefix =
+        run_dspark_mla(hidden.narrow(0, 0, rows).contiguous(),
+                       positions.narrow(0, 0, rows).contiguous(), context,
+                       attention, causal)
+            .hidden;
+    require_close(full.narrow(0, rows - 1, 1),
+                  prefix.narrow(0, rows - 1, 1), "causal query row");
+  }
+  // The last row sees everything, so both modes agree on it; the first row
+  // must differ, or the mask would be vacuous for this input.
+  DSparkShape open = causal;
+  open.causal_query_block = false;
+  const at::Tensor bidirectional =
+      run_dspark_mla(hidden, positions, context, attention, open).hidden;
+  require_close(full.narrow(0, 2, 1), bidirectional.narrow(0, 2, 1),
+                "causal last row", 0.0);
+  const double first_row_change =
+      (full.narrow(0, 0, 1).to(at::kFloat) -
+       bidirectional.narrow(0, 0, 1).to(at::kFloat))
+          .abs()
+          .max()
+          .item<double>();
+  if (!(first_row_change > 0.0)) {
+    throw std::runtime_error("causal mask did not change the first query row");
+  }
+}
+
 int main() {
   try {
     const c10::InferenceMode inference_guard;
     test_shape_and_rms();
     test_adjacent_pair_yarn();
     test_mlp_mla_and_decoder();
+    test_k31_geometry_and_causal_query_block();
     std::cout << "provider_dspark.synthetic=PASS\n";
     std::cout << "provider_dspark.authority=PROPOSAL_ONLY\n";
     return 0;

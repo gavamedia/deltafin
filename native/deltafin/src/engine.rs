@@ -11,6 +11,7 @@ use std::fmt::{self, Display, Formatter};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use crate::config::{
 };
 use crate::decode::{DecodeArena, StopReason};
 use crate::draft::{DraftSource, NgramDraftSource};
-use crate::dspark_checkpoint::{DSparkCheckpoint, DSparkConfig, OFFICIAL_PARAMETER_COUNT};
+use crate::dspark_checkpoint::{DSparkArtifact, DSparkCheckpoint, DSparkConfig};
 use crate::draft_backend::NativeDraftBackend;
 use crate::dspark_provider::NativeDSparkBackend;
 use crate::dspark_runtime::{
@@ -39,7 +40,6 @@ use crate::experts::{
     ExpertStorageLayout, ExpertUnionReadBatch, ExpertUnionReadTicket, K3_EXPERT_BASE_UNION_MAX,
     K3_EXPERT_SOURCE_BYTES, K3_EXPERT_TOP_K, K3_EXPERT_UNION_MAX, RawExpertCorpus,
 };
-use crate::inventory::PINNED_INVENTORY_SHA256;
 use crate::model::ModelSpec;
 use crate::openai::{
     AuthoritativeTarget, ClientPresence, FinishReason, StreamGenerationError, StreamPublication,
@@ -60,9 +60,10 @@ use crate::program::{
     GlobalSpinePlan, LayerSpinePlan, PackedSpineCatalog, SourceLayout, SpineRepresentation,
     TargetProgram, WeightDType, WeightStorage,
 };
+use crate::calibration::SavedCalibration;
 use crate::provider::{
-    CUDA_EXPERT_CACHE_MAX_EXPERTS, CudaExpertCachePolicy, NativeProvider, NativeProviderInventory,
-    NativeProviderMemorySnapshot, NativeProviderSession, ProviderTensor,
+    CUDA_EXPERT_CACHE_MAX_EXPERTS, CudaExpertCachePolicy, CudaLinkProbe, NativeProvider,
+    NativeProviderInventory, NativeProviderMemorySnapshot, NativeProviderSession, ProviderTensor,
     TARGET_PILOT_RESERVE_BYTES, TargetExpertBackend, TargetGlobalGroup, TargetSequence,
     TargetSequenceCommit, TargetSequenceLayerPrepare, TargetSequenceMailbox, TargetSequenceMode,
     TargetSequenceStats, TargetStateBoundary, TargetStateBranch,
@@ -85,7 +86,7 @@ use crate::spine_runtime::SpinePipeline;
 use crate::storage_homes::StorageHomes;
 use crate::storage::{
     BufferLengths, BufferRetireHook, CachePolicy, LOOSE_SPINE_DESCRIPTOR_RESERVE, Reader,
-    prepare_persistent_descriptor_capacity,
+    UnifiedBufferHooks, prepare_persistent_descriptor_capacity,
 };
 use crate::tokenizer::K3Tokenizer;
 
@@ -848,6 +849,7 @@ pub struct NativeEngineStatus<'a> {
     pub expert_pin_resident_bytes: u64,
     pub expert_pin_hits: u64,
     pub expert_pin_served_bytes: u64,
+    pub expert_pin_hooked_experts: u64,
     pub expert_cpu_threads: usize,
     pub speculative_max_drafts: usize,
     pub qwen_state: QwenRuntimeState,
@@ -1096,6 +1098,10 @@ pub struct NativeTargetEngine {
     device_selection_policy: DeviceSelectionPolicy,
     expert_backend: ResolvedExpertBackend,
     expert_cpu_threads: usize,
+    /// The machine identity `deltafin calibrate` files its results under.
+    calibration_host_key: String,
+    /// CUDA reads the next layer's likely misses ahead (`K3_CUDA_EXPERT_PREFETCH`).
+    cuda_expert_prefetch: bool,
     ngram_drafter: NgramDraftSource,
     /// The optional proposal slot: EAGLE-3.1 when installed, else DSpark.
     dspark: DSparkRuntime<NativeDraftBackend>,
@@ -1239,9 +1245,12 @@ impl NativeTargetEngine {
             inventory.providers,
             inventory.cuda_moe_compiled,
         )?;
-        let expert_cpu_threads = configured_expert_cpu_threads()?;
         let speculative_max_drafts = configured_speculative_max_drafts()?;
-        let complete_expert_union = configured_complete_expert_union()?;
+        // The provider stages complete verifier unions only in a CPU or MPS
+        // session, so CPU experts beside a CUDA spine verify tile by tile.
+        let complete_expert_union =
+            configured_complete_expert_union()? && !matches!(device, Device::Cuda(_));
+        let cuda_expert_cache_ceiling = configured_cuda_expert_cache_ceiling()?;
 
         // Resolve the root once. All subordinate paths derive from this stable
         // absolute spelling instead of repeating current-directory lookups.
@@ -1270,6 +1279,16 @@ impl NativeTargetEngine {
             RouterTrace::open(config.router_trace_mode, router_trace_path.as_deref())?;
 
         let model = ModelSpec::load_from_root(&model_root)?;
+        let target_source =
+            crate::inventory::require_installed_target(&model_root, model.target)?;
+        if let Some(dsa) = model.dsa {
+            eprintln!(
+                "[native] {}: DSA full-attention layers run as exact dense MLA; context is limited to {} tokens, where the sparse top-{} selects every position",
+                target_source.label,
+                model.exact_context_tokens(),
+                dsa.index_topk
+            );
+        }
         let program = TargetProgram::compile_with_representation(&model, representation)?;
         let layout = SourceLayout::under(&model_root);
         if representation == SpineRepresentation::QuantizedInt8 && !layout.int8_tensors.is_dir() {
@@ -1288,7 +1307,39 @@ impl NativeTargetEngine {
         let output_decoder = IncrementalUtf8Decoder::new();
 
         let provider = NativeProviderSession::target(device)?;
+        if matches!(device, Device::Cuda(_)) {
+            report_cuda_link(&provider);
+        }
         let cache_capabilities = provider.memory_snapshot(false)?;
+        if matches!(device, Device::Cuda(_)) {
+            warn_on_small_commit_headroom(cache_capabilities.total_bytes);
+        }
+        // Settings `deltafin calibrate` measured on this machine replace the
+        // defaults; an explicit environment value still wins.
+        let calibration_host_key = crate::calibration::host_key(
+            &device.to_string(),
+            cache_capabilities.total_bytes,
+            probe_host_memory().physical_bytes,
+        );
+        let calibration = crate::calibration::load(&model_root, &calibration_host_key);
+        crate::calibration::report_applied(calibration.as_ref(), &calibration_host_key);
+        let expert_backend =
+            calibrated_cuda_experts(expert_backend, config.expert_backend, calibration.as_ref())?;
+        let expert_cpu_threads = configured_expert_cpu_threads(calibration.as_ref())?;
+        let cuda_expert_tier = configured_cuda_expert_tier(calibration.as_ref())?;
+        let cuda_tier_pin_bytes = configured_cuda_tier_pin_bytes(calibration.as_ref())?;
+        let spine_read_threads = calibrated_read_threads(
+            config.spine_read_threads,
+            calibration.as_ref(),
+            "K3_SPINE_READ_THREADS",
+            crate::config::parse_spine_read_threads,
+        )?;
+        let expert_read_threads = calibrated_read_threads(
+            config.expert_read_threads,
+            calibration.as_ref(),
+            "K3_EXPERT_READ_THREADS",
+            crate::config::parse_expert_read_threads,
+        )?;
         let cache_host = probe_host_memory();
         let source_layer_bytes = program.int8_stream_layer_bytes()?;
         let spine_cache = configured_spine_cache_plan(
@@ -1406,16 +1457,31 @@ impl NativeTargetEngine {
         // authoritative read. The automatic default sizes the budget to
         // exactly the qualifying roster, capped by live free memory minus a
         // reserved headroom — thin history or a tight host resolves to off.
-        // CUDA keeps its provider-owned device cache, so the host tier is
-        // limited to the scattered-span backends.
+        // CUDA keeps its provider-owned device cache; there the host tier is
+        // opt-in (K3_CUDA_EXPERT_TIER) and its spans upload in place of reads.
         let expert_heat = ExpertHeat::open(&model_root, config.expert_heat);
         let expert_pin_budget_bytes = match config.expert_pin_bytes {
             Some(bytes) => bytes,
-            None => resolve_auto_pin_budget(
-                expert_heat.snapshot(),
-                experts.layout().expert_span_bytes(),
-                probe_host_memory().available_bytes,
-            ),
+            None => {
+                let automatic = resolve_auto_pin_budget(
+                    expert_heat.snapshot(),
+                    experts.layout().expert_span_bytes(),
+                    probe_host_memory().available_bytes,
+                );
+                // On CUDA only the page-locked part of the tier pays: a
+                // pageable span uploads through a synchronous staged copy and
+                // displaces file cache the spine and other experts rely on
+                // (measured slower than no tier at 180 GiB, ~4% faster at a
+                // fully locked 30 GiB on a 255 GB host).
+                if matches!(
+                    expert_backend,
+                    ResolvedExpertBackend::Cuda | ResolvedExpertBackend::CudaAuto
+                ) {
+                    automatic.min(cuda_tier_pin_bytes)
+                } else {
+                    automatic
+                }
+            }
         };
         // The tier is sized and charged only after residency and the Qwen
         // drafter are chosen (see the admission below), so a pin budget can
@@ -1424,7 +1490,13 @@ impl NativeTargetEngine {
             && matches!(
                 expert_backend,
                 ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
-            ))
+            )
+            || expert_pin_budget_bytes > 0
+                && matches!(
+                    expert_backend,
+                    ResolvedExpertBackend::Cuda | ResolvedExpertBackend::CudaAuto
+                )
+                && cuda_expert_tier)
         .then(|| {
             ExpertPinTier::plan(
                 expert_heat.snapshot(),
@@ -1434,17 +1506,54 @@ impl NativeTargetEngine {
         })
         .flatten();
         let expert_reader_workers =
-            configured_expert_reader_workers(config.expert_read_threads, storage_drives);
+            configured_expert_reader_workers(expert_read_threads, storage_drives);
         let metal_expert_retire_hook: Option<BufferRetireHook> =
             (expert_backend == ResolvedExpertBackend::Metal).then(|| {
                 let session = provider.lease();
                 Arc::new(move || session.flush_metal_expert_cache()) as BufferRetireHook
             });
         let metal_expert_wrapper_retention = metal_expert_retire_hook.is_some();
-        let mut expert_reader = Reader::with_arena_capacity_and_retire_hook(
+        // On CUDA the storage arena is page-locked (pinned) host memory: the
+        // reader fills it straight from disk and every H2D spine/expert copy
+        // becomes a direct DMA instead of a staged pageable transfer (measured
+        // 36 vs 8 GB/s on the dev box). Every other device keeps the ordinary
+        // Rust-allocated arena. The spine (kind 0) and expert (kind 1) arenas
+        // are tracked separately; `K3_CUDA_PIN_EXPERTS=0` keeps the expert
+        // arena pageable for A/B measurement.
+        let cuda_pinned_arena = matches!(provider.device(), Device::Cuda(_));
+        let make_pinned_hooks = |kind: u64| -> Option<UnifiedBufferHooks> {
+            cuda_pinned_arena.then(|| {
+                let session = provider.lease();
+                let allocate_session = Arc::clone(&session);
+                UnifiedBufferHooks {
+                    allocate: Arc::new(move |bytes, alignment| {
+                        let pointer =
+                            allocate_session.allocate_pinned(bytes, alignment, kind)?;
+                        NonNull::new(pointer).ok_or_else(|| {
+                            DeltafinError::new(
+                                "CUDA pinned arena allocation returned a null pointer",
+                            )
+                        })
+                    }),
+                    release: Arc::new(move |pointer| {
+                        session.release_pinned(pointer.as_ptr())
+                    }),
+                }
+            })
+        };
+        let cuda_spine_hooks = make_pinned_hooks(0);
+        let cuda_expert_hooks = std::env::var("K3_CUDA_PIN_EXPERTS")
+            .map_or(true, |value| value != "0")
+            .then(|| make_pinned_hooks(1))
+            .flatten();
+        // Host-tier spans on CUDA take the same page-locked allocation, so a
+        // tier hit uploads as a direct DMA instead of a synchronous staged copy.
+        let cuda_tier_hooks = cuda_expert_hooks.clone();
+        let mut expert_reader = Reader::with_arena_capacity_and_hooks(
             expert_reader_workers,
             EXPERT_ARENA_SLOTS,
             metal_expert_retire_hook.clone(),
+            cuda_expert_hooks,
         )?;
         expert_reader.set_storage_homes(storage_homes.clone());
         // The nine-row verifier's compact expert slab is a startup resource,
@@ -1465,19 +1574,40 @@ impl NativeTargetEngine {
         // must never trigger a remote fetch. CUDA uses its separate provider-
         // owned cache plan and requires one contiguous miss slab, so the
         // scattered host-span path is intentionally limited to CPU/Metal.
-        let expert_prefetch_enabled = experts.lazy_missing_files() == 0
-            && matches!(
-                expert_backend,
-                ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
-            );
+        //
+        // CUDA may opt in with `K3_CUDA_EXPERT_PREFETCH=on`: the next layer's
+        // likely misses (the previous token's routes there, minus what the
+        // host tier holds) are read during the current layer into their own
+        // page-locked one-expert slots, and the CUDA miss plan takes a hit's
+        // span instead of reading it.
+        let cuda_expert_prefetch = matches!(
+            expert_backend,
+            ResolvedExpertBackend::Cuda | ResolvedExpertBackend::CudaAuto
+        ) && experts.layout() == ExpertStorageLayout::RawV1
+            && configured_cuda_expert_prefetch(calibration.as_ref())?;
+        let expert_prefetch_enabled = expert_prefetch_expected(
+            expert_backend,
+            device,
+            cuda_expert_prefetch,
+            experts.lazy_missing_files(),
+        );
         let expert_prefetch_reader = expert_prefetch_enabled
             .then(|| {
-                Reader::with_arena_capacity_and_retire_hook(
-                    expert_reader_workers,
-                    EXPERT_PREFETCH_ARENA_SLOTS,
-                    metal_expert_retire_hook.clone(),
-                )
-                .map(|mut reader| {
+                let reader = if cuda_expert_prefetch {
+                    Reader::with_arena_capacity_and_hooks(
+                        expert_reader_workers,
+                        EXPERT_PREFETCH_ARENA_SLOTS,
+                        None,
+                        make_pinned_hooks(1),
+                    )
+                } else {
+                    Reader::with_arena_capacity_and_retire_hook(
+                        expert_reader_workers,
+                        EXPERT_PREFETCH_ARENA_SLOTS,
+                        metal_expert_retire_hook.clone(),
+                    )
+                };
+                reader.map(|mut reader| {
                     reader.set_storage_homes(storage_homes.clone());
                     reader
                 })
@@ -1486,15 +1616,31 @@ impl NativeTargetEngine {
         // The gate governs only speculative reads, so it exists exactly when
         // the speculative reader does; `K3_PILOT_GATE=off` keeps the legacy
         // ungoverned scheduler with no governor in the loop.
-        let pilot_gate = expert_prefetch_enabled
-            .then(|| {
-                PilotGate::new(
-                    config.pilot_gate,
-                    config.pilot_gate_threshold,
-                    config.pilot_gate_warmup,
-                )
-            })
-            .flatten();
+        // CUDA has no PILOT hints and no legacy schedule to preserve, so its
+        // governor is always on, with the previous-token predictor alone.
+        let pilot_gate = if cuda_expert_prefetch {
+            PilotGate::new(
+                crate::config::PilotGateRequest::On,
+                config.pilot_gate_threshold,
+                config.pilot_gate_warmup,
+            )
+            .map(PilotGate::without_pilot_hints)
+        } else {
+            expert_prefetch_enabled
+                .then(|| {
+                    PilotGate::new(
+                        config.pilot_gate,
+                        config.pilot_gate_threshold,
+                        config.pilot_gate_warmup,
+                    )
+                })
+                .flatten()
+        };
+        if cuda_expert_prefetch {
+            eprintln!(
+                "[native] CUDA expert prefetch: on (next layer's likely misses from the previous token's routes, read during the current layer)"
+            );
+        }
 
         // Ordinary Reader slabs allocate lazily; the optional compact wide
         // expert slab above is already reflected in the live host snapshot.
@@ -1517,7 +1663,7 @@ impl NativeTargetEngine {
         // PILOT storage is likewise fixed before any retained layer is chosen.
         let eagle3_context = eagle3_context(context_growth);
         let slot_model_reserve =
-            draft_slot_provider_reserve(config, &model_root, device, eagle3_context)?;
+            draft_slot_provider_reserve(config, &model_root, device, eagle3_context, model.target)?;
         // A slot drafter verifies through ordinary prefix commits. Withhold
         // the widest verify's prefix record now, as Qwen withholds its
         // verifier: a plan that spends every spare byte on pins and spine
@@ -1534,7 +1680,8 @@ impl NativeTargetEngine {
             .checked_add(verify_snapshots.bytes_per_kda_generation)
             .and_then(|bytes| bytes.checked_add(dspark_reserve))
             .and_then(|bytes| {
-                bytes.checked_add(if expert_prefetch_enabled {
+                // CUDA prefetch predicts from the previous token, not PILOT.
+                bytes.checked_add(if expert_prefetch_enabled && !cuda_expert_prefetch {
                     TARGET_PILOT_RESERVE_BYTES
                 } else {
                     0
@@ -1587,7 +1734,8 @@ impl NativeTargetEngine {
             provider_memory_snapshot,
             fixed.provider_bytes,
             provider_layer_bytes.iter().copied().max().unwrap_or(0),
-        );
+        )
+        .map(|budget| budget.with_ceiling(cuda_expert_cache_ceiling));
         let fixed = match &cuda_expert_cache {
             Some(budget) => FixedCosts {
                 host_bytes: fixed.host_bytes,
@@ -1601,6 +1749,23 @@ impl NativeTargetEngine {
                     })?,
             },
             None => fixed,
+        };
+        // A staged spine layer uploads while the one before it still computes,
+        // so the device holds a second transient layer.
+        let cuda_spine_staging = matches!(device, Device::Cuda(_))
+            && configured_cuda_spine_staging(calibration.as_ref())?;
+        let fixed = if cuda_spine_staging {
+            FixedCosts {
+                host_bytes: fixed.host_bytes,
+                provider_bytes: fixed
+                    .provider_bytes
+                    .checked_add(provider_layer_bytes.iter().copied().max().unwrap_or(0))
+                    .ok_or_else(|| {
+                        DeltafinError::new("CUDA spine staging overflows fixed provider costs")
+                    })?,
+            }
+        } else {
+            fixed
         };
         let qwen_context_capacity = qwen_context_capacity(context_growth)?;
         let discovered_qwen = if qwen_usable_by_run(config) {
@@ -1696,7 +1861,7 @@ impl NativeTargetEngine {
             }
         };
         let spine_reader_workers = configured_spine_reader_workers(
-            config.spine_read_threads,
+            spine_read_threads,
             // The measured six-reader tuple belongs to automatic streaming.
             // An explicit cache override keeps the portable reader default
             // unless its independent thread override was also supplied.
@@ -1706,20 +1871,29 @@ impl NativeTargetEngine {
             max_buffer_length,
         );
         // Each extra drive needs its own queue depth to stream its share.
-        let spine_reader_workers = if config.spine_read_threads.is_none() && storage_drives > 1 {
+        let spine_reader_workers = if spine_read_threads.is_none() && storage_drives > 1 {
             (spine_reader_workers + 2 * (storage_drives - 1))
                 .min(crate::config::MAX_SPINE_READ_THREADS)
         } else {
             spine_reader_workers
         };
-        let mut spine_pipeline = SpinePipeline::with_resident_prefix(
+        let expert_pin_tier = expert_pin_tier
+            .map(|tier| tier.with_span_hooks(cuda_tier_hooks, cuda_tier_pin_bytes));
+        let mut spine_pipeline = SpinePipeline::with_resident_prefix_and_hooks(
             spine_reader_workers,
             SPINE_ARENA_SLOTS,
             u32::try_from(residency.resident_layers).map_err(|_| {
                 DeltafinError::new("resident layer prefix does not fit the spine ABI")
             })?,
+            cuda_spine_hooks,
         )?;
         spine_pipeline.set_storage_homes(storage_homes.clone());
+        if cuda_spine_staging {
+            spine_pipeline.enable_staging();
+            eprintln!(
+                "[native] CUDA spine staging: on (each transient layer uploads on a side stream while the previous one computes; one more transient layer of VRAM)"
+            );
+        }
 
         // Freeze the session's expert-cache budget before anything can run a
         // target sequence or availability probe (both freeze the policy). An
@@ -1735,13 +1909,19 @@ impl NativeTargetEngine {
                 budget.policy.reserve_bytes as f64 / (1_u64 << 30) as f64,
                 residency.resident_layers,
             );
+            if budget.auto_released_experts > 0 {
+                eprintln!(
+                    "[native] CUDA expert cache: auto gave {} experts of VRAM to the spine: below one token's {} routed experts an LRU cache gets no cross-token hits (K3_CUDA_EXPERT_CACHE=N keeps a cache)",
+                    budget.auto_released_experts, CUDA_EXPERT_CACHE_MAX_EXPERTS,
+                );
+            }
         }
 
         // Admit PILOT only after its complete provider-memory reserve has
         // participated in residency selection, and before the first global or
         // layer bind. Its predictions remain scheduling-only; the independent
         // authoritative K3 mailbox still decides all executed experts.
-        if expert_prefetch_enabled {
+        if expert_prefetch_enabled && !cuda_expert_prefetch {
             let admission = provider.enable_target_pilot()?;
             if admission.reserve_bytes != TARGET_PILOT_RESERVE_BYTES {
                 return Err(DeltafinError::new(
@@ -1756,11 +1936,11 @@ impl NativeTargetEngine {
         // persistent layer/expert arena high-water phase.
         bind_target_globals_once(&provider, &global_plans)?;
         let dspark =
-            build_native_draft_slot(config, &provider, &model_root, device, eagle3_context)?;
+            build_native_draft_slot(config, &provider, &model_root, target_source, device, eagle3_context)?;
         let qwen =
             QwenRuntime::from_plan(qwen_plan, &provider, &model_root, Arc::clone(&tokenizer));
         let target_reuse_identity = TargetReuseIdentity {
-            model_inventory: PINNED_INVENTORY_SHA256,
+            model_inventory: target_source.inventory_sha256,
             device,
             spine: program.representation(),
             expert_backend,
@@ -1785,6 +1965,8 @@ impl NativeTargetEngine {
             device_selection_policy: device_selection.policy,
             expert_backend,
             expert_cpu_threads,
+            calibration_host_key,
+            cuda_expert_prefetch,
             ngram_drafter: NgramDraftSource::default(),
             dspark,
             qwen,
@@ -1886,6 +2068,10 @@ impl NativeTargetEngine {
             expert_pin_served_bytes: self.expert_pin_tier.as_ref().map_or(0, |tier| {
                 tier.hits().saturating_mul(tier.span_bytes() as u64)
             }),
+            expert_pin_hooked_experts: self
+                .expert_pin_tier
+                .as_ref()
+                .map_or(0, ExpertPinTier::hooked_experts),
             expert_cpu_threads: self.expert_cpu_threads,
             speculative_max_drafts: self.speculative_max_drafts,
             qwen_state: self.qwen.state,
@@ -1938,20 +2124,22 @@ impl NativeTargetEngine {
             ));
         }
         if self.expert_pin_tier.is_some()
-            && !matches!(
-                self.expert_backend,
-                ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
-            )
-        {
-            return Err(DeltafinError::new(
-                "the learned expert pin tier is limited to the scattered-span backends",
-            ));
-        }
-        let prefetch_expected = self.experts.lazy_missing_files() == 0
             && matches!(
                 self.expert_backend,
-                ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal
-            );
+                ResolvedExpertBackend::Cuda | ResolvedExpertBackend::CudaAuto
+            )
+            && self.experts.layout() != ExpertStorageLayout::RawV1
+        {
+            return Err(DeltafinError::new(
+                "the learned expert pin tier on CUDA requires raw-v1 expert spans",
+            ));
+        }
+        let prefetch_expected = expert_prefetch_expected(
+            self.expert_backend,
+            self.device,
+            self.cuda_expert_prefetch,
+            self.experts.lazy_missing_files(),
+        );
         if self.expert_prefetch_reader.is_some() != prefetch_expected
             || self
                 .expert_prefetch_reader
@@ -2501,7 +2689,7 @@ impl NativeTargetEngine {
         })
     }
 
-    fn admit_context_chunk(&self, needed_tokens: u64) -> Result<u64> {
+    fn admit_context_chunk(&mut self, needed_tokens: u64) -> Result<u64> {
         self.admit_context_growth(needed_tokens, true)
     }
 
@@ -2510,7 +2698,7 @@ impl NativeTargetEngine {
     /// sleeps, or waits — for opportunistic envelope pre-admission, where a
     /// refusal is an ordinary fallback to incremental growth rather than a
     /// failure worth stalling a request over.
-    fn admit_context_growth(&self, needed_tokens: u64, patient: bool) -> Result<u64> {
+    fn admit_context_growth(&mut self, needed_tokens: u64, patient: bool) -> Result<u64> {
         if needed_tokens <= self.committed_context_tokens
             || self.committed_context_tokens > self.mla_capacity_tokens
             || needed_tokens > self.context_growth.admitted_expanded_context_tokens
@@ -2529,6 +2717,14 @@ impl NativeTargetEngine {
         let first =
             admit_live_context_growth(probe_host_memory(), provider_memory(before), admission);
         let Err(mut last_error) = first else {
+            eprintln!(
+                "[native] context growth {}->{} tokens admitted: provider active={}, reserved={}, free={}",
+                admission.committed_capacity_tokens,
+                admission.next_capacity_tokens,
+                optional_mib(before.active_bytes),
+                optional_mib(before.reserved_bytes),
+                optional_mib(before.available_bytes),
+            );
             return Ok(admission.next_capacity_tokens);
         };
         // Before treating this as someone else's memory pressure, shed our
@@ -2566,6 +2762,37 @@ impl NativeTargetEngine {
         if !patient {
             return Err(last_error);
         }
+        // The resident spine prefix is a startup speed choice that spends the
+        // card's memory before any context exists; exact context growth
+        // outranks it. On a discrete device release the prefix tail one layer
+        // at a time until the growth fits. A released layer streams like any
+        // other transient layer from then on.
+        if matches!(self.device, Device::Cuda(_)) {
+            while self.spine_pipeline.resident_prefix_layers() > 0 {
+                let keep = self.spine_pipeline.resident_prefix_layers() - 1;
+                let released = self
+                    .spine_pipeline
+                    .release_resident_tail(&self.provider, keep)?;
+                self.residency.resident_layers = keep as usize;
+                self.residency.resident_provider_bytes =
+                    self.residency.resident_provider_bytes.saturating_sub(released);
+                let after = self.provider.memory_snapshot(true)?;
+                let admitted =
+                    admit_live_context_growth(probe_host_memory(), provider_memory(after), admission);
+                eprintln!(
+                    "[native] released resident spine layer {keep} ({:.2} MiB) for exact context growth {}->{} tokens; {} resident layer(s) remain{}",
+                    released as f64 / (1_u64 << 20) as f64,
+                    admission.committed_capacity_tokens,
+                    admission.next_capacity_tokens,
+                    keep,
+                    if admitted.is_ok() { "" } else { ", still short" },
+                );
+                match admitted {
+                    Ok(()) => return Ok(admission.next_capacity_tokens),
+                    Err(still_refused) => last_error = still_refused,
+                }
+            }
+        }
         // Live pressure at a growth boundary is often another process's
         // transient spike, not this process's fault. Shed what is optional
         // (unused accelerator cache), then wait bounded intervals for the
@@ -2587,7 +2814,7 @@ impl NativeTargetEngine {
         let pressure_retries =
             u32::try_from((patience_seconds / PRESSURE_RETRY_DELAY.as_secs()).max(1))
                 .unwrap_or(u32::MAX);
-        let mut last_reserved: Option<(Option<u64>, Option<u64>)> = None;
+        let mut last_reserved: Option<(Option<u64>, Option<u64>, Option<u64>)> = None;
         for attempt in 1..=pressure_retries {
             let trim = self.device != Device::Cpu;
             let before_retry = self.provider.memory_snapshot(false)?;
@@ -2605,7 +2832,7 @@ impl NativeTargetEngine {
             } else {
                 probe_host_memory()
             };
-            last_reserved = Some((before_retry.reserved_bytes, after.reserved_bytes));
+            last_reserved = Some((before_retry.reserved_bytes, after.reserved_bytes, after.active_bytes));
             match admit_live_context_growth(host, provider_memory(after), admission) {
                 Ok(()) => {
                     if attempt > 1 {
@@ -2639,11 +2866,13 @@ impl NativeTargetEngine {
                 }
             }
         }
-        let (reserved_before, reserved_after) = last_reserved.unwrap_or((None, None));
+        let (reserved_before, reserved_after, active_after) =
+            last_reserved.unwrap_or((None, None, None));
         Err(DeltafinError::new(format!(
-            "{last_error}; admission still failed after releasing unused accelerator cache (reserved before={}, after={}) and waiting {}s for live memory pressure to clear",
+            "{last_error}; admission still failed after releasing unused accelerator cache (reserved before={}, after={}, active after={}) and waiting {}s for live memory pressure to clear",
             optional_mib(reserved_before),
             optional_mib(reserved_after),
+            optional_mib(active_after),
             u64::from(pressure_retries - 1) * PRESSURE_RETRY_DELAY.as_secs(),
         )))
     }
@@ -2850,6 +3079,7 @@ fn build_native_draft_slot(
     config: &RuntimeConfig,
     provider: &NativeProviderSession,
     model_root: &Path,
+    target_source: &'static crate::k3_source::TargetSource,
     device: Device,
     eagle3_context: usize,
 ) -> Result<DSparkRuntime<NativeDraftBackend>> {
@@ -2858,7 +3088,14 @@ fn build_native_draft_slot(
         let loaded = (|| -> Result<NativeEagle3Backend> {
             let checkpoint =
                 Eagle3Checkpoint::open(&model_root.join(eagle3_provider::DIRECTORY))?;
-            NativeEagle3Backend::bind(provider, &checkpoint, model_root, device, eagle3_context)
+            NativeEagle3Backend::bind(
+                provider,
+                &checkpoint,
+                model_root,
+                target_source,
+                device,
+                eagle3_context,
+            )
         })();
         let backend = match (config.eagle3, loaded) {
             (_, Ok(backend)) => {
@@ -2883,13 +3120,14 @@ fn build_native_draft_slot(
         )
         .map_err(|error| DeltafinError::new(format!("configure native EAGLE-3 runtime: {error}")));
     }
-    build_native_dspark(config, provider, model_root, device)
+    build_native_dspark(config, provider, model_root, target_source, device)
 }
 
 fn build_native_dspark(
     config: &RuntimeConfig,
     provider: &NativeProviderSession,
     model_root: &Path,
+    target_source: &'static crate::k3_source::TargetSource,
     device: Device,
 ) -> Result<DSparkRuntime<NativeDraftBackend>> {
     let runtime_config = DSparkRuntimeConfig {
@@ -2900,18 +3138,20 @@ fn build_native_dspark(
         min_auto_speedup: config.dspark_min_auto_speedup,
         ..DSparkRuntimeConfig::default()
     };
-    let directory = model_root.join("k3-draft-dspark");
+    let artifact = DSparkArtifact::for_target(target_source.model);
+    let directory = model_root.join(artifact.directory);
     let eligible = dspark_eligible(config, &directory, device);
     let backend = if eligible {
         let loaded = (|| -> Result<NativeDSparkBackend> {
-            let checkpoint_config = DSparkConfig::load_official(&directory)?;
-            if checkpoint_config != DSparkConfig::OFFICIAL {
-                return Err(DeltafinError::new(
-                    "DSpark configuration differs from the pinned K3 proposal contract",
-                ));
+            let checkpoint_config = DSparkConfig::load(&directory, artifact)?;
+            if checkpoint_config != artifact.config {
+                return Err(DeltafinError::new(format!(
+                    "DSpark configuration differs from the pinned {} proposal contract",
+                    artifact.label
+                )));
             }
-            let checkpoint = DSparkCheckpoint::open_official(&directory)?;
-            NativeDSparkBackend::bind(provider, &checkpoint, model_root, device)
+            let checkpoint = DSparkCheckpoint::open(&directory, artifact)?;
+            NativeDSparkBackend::bind(provider, &checkpoint, model_root, target_source, device)
         })();
         match (config.dspark, loaded) {
             (_, Ok(backend)) => Some(NativeDraftBackend::DSpark(backend)),
@@ -2940,29 +3180,26 @@ fn draft_slot_provider_reserve(
     model_root: &Path,
     device: Device,
     eagle3_context: usize,
+    target: crate::k3_source::TargetModel,
 ) -> Result<u64> {
     if eagle3_selected(config, model_root, device) {
         return eagle3_provider::provider_reserve(eagle3_context);
     }
-    dspark_provider_reserve(config, model_root, device)
+    dspark_provider_reserve(config, model_root, device, target)
 }
 
 fn dspark_provider_reserve(
     config: &RuntimeConfig,
     model_root: &Path,
     device: Device,
+    target: crate::k3_source::TargetModel,
 ) -> Result<u64> {
-    if !dspark_eligible(config, &model_root.join("k3-draft-dspark"), device) {
+    let artifact = DSparkArtifact::for_target(target);
+    if !dspark_eligible(config, &model_root.join(artifact.directory), device) {
         return Ok(0);
     }
-    let shape = DSparkConfig::OFFICIAL;
-    let embedding_parameters = shape
-        .vocab_size
-        .checked_mul(shape.hidden_size)
-        .ok_or_else(|| DeltafinError::new("DSpark embedding size overflowed"))?;
-    let owned_parameters = OFFICIAL_PARAMETER_COUNT
-        .checked_sub(embedding_parameters)
-        .ok_or_else(|| DeltafinError::new("DSpark owned parameter count underflowed"))?;
+    let shape = artifact.config;
+    let owned_parameters = artifact.owned_parameter_count();
     let owned_bytes = owned_parameters
         .checked_mul(2)
         .ok_or_else(|| DeltafinError::new("DSpark owned storage overflowed"))?;
@@ -3470,6 +3707,16 @@ impl NativeTargetEngine {
             )?;
             let mut counters = NativeRunCounters {
                 storage_at_start: self.storage_bytes(),
+                pin_hits_at_start: self.expert_pin_tier.as_ref().map_or(0, ExpertPinTier::hits),
+                load: stats
+                    .then(|| {
+                        let ordinal = match self.device {
+                            Device::Cuda(ordinal) => Some(ordinal),
+                            Device::Cpu | Device::Mps => None,
+                        };
+                        crate::load_monitor::LoadMonitor::start(&self.model_root, ordinal)
+                    })
+                    .flatten(),
                 ..NativeRunCounters::default()
             };
             if let Some(stop) = decode.stop_reason() {
@@ -3486,6 +3733,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
                 }
                 self.finish_output(output)?;
@@ -3509,6 +3757,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
                 }
                 self.finish_output(output)?;
@@ -3527,6 +3776,9 @@ impl NativeTargetEngine {
                 .then(|| {
                     self.dspark
                         .begin_request(prompt, target_cache, reusable_target)
+                        .map_err(|error| {
+                            eprintln!("[native] DSpark sits out this request: {error}");
+                        })
                         .ok()
                 })
                 .flatten();
@@ -3554,6 +3806,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
                     }
                     self.finish_output(output)?;
@@ -3620,6 +3873,9 @@ impl NativeTargetEngine {
             };
             generated.push(initial_token);
             counters.generated_tokens = counters.generated_tokens.saturating_add(1);
+            if let Some(load) = &counters.load {
+                load.mark_decode();
+            }
             if let Some(events) = events.as_deref_mut() {
                 events.emit_prefill_done_with_profile(
                     elapsed_ns(started),
@@ -3637,6 +3893,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
             }
 
@@ -3647,6 +3904,7 @@ impl NativeTargetEngine {
                 interrupted_after_prefill || interrupt.requested(),
             );
             let mut decode_step = 0_u64;
+            let mut dspark_error_reported = false;
             let mut qwen_policy = QwenRequestPolicy::new(
                 qwen_allowed_for_request(allow_dspark) && self.qwen.is_available(),
                 self.speculative_max_drafts,
@@ -3677,6 +3935,12 @@ impl NativeTargetEngine {
                     dspark_lease.as_ref().and_then(|lease| {
                         self.dspark
                             .propose(lease, pending_token, u8::try_from(draft_budget.min(7)).ok())
+                            .map_err(|error| {
+                                if !dspark_error_reported {
+                                    dspark_error_reported = true;
+                                    eprintln!("[native] DSpark proposal failed: {error}");
+                                }
+                            })
                             .ok()
                             .flatten()
                     })
@@ -4048,6 +4312,7 @@ impl NativeTargetEngine {
                         started,
                         self.storage_homes.as_deref(),
                         self.storage_bytes(),
+                        self.expert_pin_tier.as_ref(),
                     );
                 }
             }
@@ -4333,6 +4598,7 @@ impl NativeTargetEngine {
                 stop_reason_name(generation.stop),
                 completion_text,
                 serde_json::json!({
+                    "calibration_host_key": self.calibration_host_key,
                     "qwen_state": self.qwen.state.to_string(),
                     "qwen": {
                         "reserved_provider_bytes": self.qwen.reserved_provider_bytes,
@@ -5470,6 +5736,10 @@ struct NativeRunCounters {
     /// Reader byte counts when this run started; `--stats` reports the
     /// difference, so a long-lived server reports per request.
     storage_at_start: StorageBytes,
+    /// The pin tier's hit counter when this run started.
+    pin_hits_at_start: u64,
+    /// `--stats` hardware sampling for this run.
+    load: Option<crate::load_monitor::LoadMonitor>,
     target_chunks: u64,
     committed_positions: u64,
     streamed_layer_passes: u64,
@@ -5696,14 +5966,8 @@ fn target_expert_backend(backend: ResolvedExpertBackend) -> TargetExpertBackend 
     }
 }
 
-fn configured_expert_cpu_threads() -> Result<usize> {
-    let configured = std::env::var_os("K3_GEMV_THREADS")
-        .map(|value| {
-            value.into_string().map_err(|_| {
-                DeltafinError::new("K3_GEMV_THREADS must be valid UTF-8 and a positive integer")
-            })
-        })
-        .transpose()?;
+fn configured_expert_cpu_threads(calibration: Option<&SavedCalibration>) -> Result<usize> {
+    let configured = crate::calibration::setting(calibration, "K3_GEMV_THREADS")?;
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     resolve_expert_cpu_threads(configured.as_deref(), available, cfg!(target_os = "linux"))
 }
@@ -5728,6 +5992,226 @@ fn configured_complete_expert_union() -> Result<bool> {
         })
         .transpose()?;
     resolve_complete_expert_union(configured.as_deref())
+}
+
+/// A reader thread count: the command line or environment, else the
+/// calibrated value, else `None` for the automatic count. `auto` in the
+/// environment asks for the automatic count over a calibrated one.
+fn calibrated_read_threads(
+    configured: Option<usize>,
+    calibration: Option<&SavedCalibration>,
+    name: &str,
+    parse: fn(&str) -> Result<usize>,
+) -> Result<Option<usize>> {
+    if configured.is_some() {
+        return Ok(configured);
+    }
+    match crate::calibration::setting(calibration, name)? {
+        Some(raw) if !raw.trim().eq_ignore_ascii_case("auto") => parse(raw.trim()).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn configured_cuda_expert_tier(calibration: Option<&SavedCalibration>) -> Result<bool> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERT_TIER")?;
+    resolve_cuda_expert_tier(configured.as_deref())
+}
+
+/// Opt-in while it is measured: the learned host-RAM tier on the CUDA path,
+/// whose spans upload in place of disk reads.
+/// Where a CUDA run computes its routed experts (`K3_CUDA_EXPERTS`): `gpu`
+/// uploads the missed ones over PCIe, `cpu` computes them on the CPU expert
+/// pool from host memory while the spine stays on the GPU. Most misses are
+/// already in host RAM, so the CPU skips a copy and an upload; on a 24-CPU
+/// host with 16 pool threads that was 13 % faster per token. Only an
+/// automatic backend follows it: an explicit `--expert-backend` wins.
+fn calibrated_cuda_experts(
+    resolved: ResolvedExpertBackend,
+    request: ExpertBackendRequest,
+    calibration: Option<&SavedCalibration>,
+) -> Result<ResolvedExpertBackend> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERTS")?;
+    resolve_cuda_experts(configured.as_deref(), resolved, request)
+}
+
+fn resolve_cuda_experts(
+    configured: Option<&str>,
+    resolved: ResolvedExpertBackend,
+    request: ExpertBackendRequest,
+) -> Result<ResolvedExpertBackend> {
+    match configured.map(str::trim) {
+        None | Some("gpu") => Ok(resolved),
+        Some("cpu")
+            if request == ExpertBackendRequest::Auto
+                && resolved == ResolvedExpertBackend::CudaAuto =>
+        {
+            Ok(ResolvedExpertBackend::Cpu)
+        }
+        Some("cpu") => Ok(resolved),
+        Some(_) => Err(DeltafinError::new("K3_CUDA_EXPERTS must be gpu or cpu")),
+    }
+}
+
+/// CPU and Metal experts read the next layer's likely experts ahead through
+/// the PILOT admission, which needs a CPU or MPS provider session, so CPU
+/// experts beside a CUDA spine go without it. CUDA experts have their own
+/// opt-in reader.
+fn expert_prefetch_expected(
+    backend: ResolvedExpertBackend,
+    device: Device,
+    cuda_expert_prefetch: bool,
+    lazy_missing_files: usize,
+) -> bool {
+    let pilot_reader = matches!(backend, ResolvedExpertBackend::Cpu | ResolvedExpertBackend::Metal)
+        && !matches!(device, Device::Cuda(_));
+    lazy_missing_files == 0 && (pilot_reader || cuda_expert_prefetch)
+}
+
+fn configured_cuda_expert_prefetch(calibration: Option<&SavedCalibration>) -> Result<bool> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERT_PREFETCH")?;
+    match configured.as_deref().map(str::trim) {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(_) => Err(DeltafinError::new("K3_CUDA_EXPERT_PREFETCH must be on or off")),
+    }
+}
+
+fn configured_cuda_spine_staging(calibration: Option<&SavedCalibration>) -> Result<bool> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_SPINE_STAGE")?;
+    match configured.as_deref().map(str::trim) {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(_) => Err(DeltafinError::new("K3_CUDA_SPINE_STAGE must be on or off")),
+    }
+}
+
+fn resolve_cuda_expert_tier(configured: Option<&str>) -> Result<bool> {
+    match configured.map(str::trim) {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(_) => Err(DeltafinError::new("K3_CUDA_EXPERT_TIER must be on or off")),
+    }
+}
+
+/// Measure this machine's host->device link once at startup and print it, so
+/// a run's log says what the pinned and pageable upload paths are worth here.
+/// A probe that cannot run is reported and leaves every plan unchanged.
+fn report_cuda_link(provider: &NativeProviderSession) {
+    let gbps = |rate: Option<f64>| {
+        rate.map_or_else(
+            || "unmeasured".to_owned(),
+            |rate| format!("{:.1} GB/s", rate / 1e9),
+        )
+    };
+    match provider.cuda_link_probe() {
+        Ok(CudaLinkProbe {
+            pinned_bytes_per_second,
+            pageable_bytes_per_second,
+        }) => eprintln!(
+            "[native] CUDA link probe: host->device {} from page-locked memory, {} from pageable memory",
+            gbps(pinned_bytes_per_second),
+            gbps(pageable_bytes_per_second),
+        ),
+        Err(error) => eprintln!("[native] CUDA link probe unavailable: {error}"),
+    }
+}
+
+/// Spare commit, beyond the card's own memory, below which a CUDA start warns.
+const CUDA_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
+
+/// Windows charges every device allocation to the system commit (RAM plus
+/// page files) as well, so with a tiny or still-growing page file a CUDA
+/// allocation fails while VRAM is free. Warn at startup instead of leaving a
+/// mid-run out-of-memory unexplained. Other hosts have no such charge.
+fn warn_on_small_commit_headroom(device_total_bytes: Option<u64>) {
+    #[cfg(windows)]
+    {
+        let (Some(memory), Some(device_total)) =
+            (deltafin_sys::memory::system_memory(), device_total_bytes)
+        else {
+            return;
+        };
+        if let Some(text) = commit_headroom_warning(
+            memory.commit_available_bytes,
+            memory.commit_limit_bytes,
+            device_total,
+        ) {
+            eprintln!("[native] {text}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = device_total_bytes;
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn commit_headroom_warning(available: u64, limit: u64, device_total: u64) -> Option<String> {
+    let needed = device_total.saturating_add(CUDA_COMMIT_HEADROOM_BYTES);
+    let gib = |bytes: u64| bytes as f64 / f64::from(1_u32 << 30);
+    (available < needed).then(|| {
+        format!(
+            "warning: Windows has {:.1} GiB of commit left of a {:.1} GiB limit (RAM + page file); CUDA charges the card's {:.1} GiB to it too, so device allocations may fail with VRAM free. Set a fixed page file of at least {:.0} GiB more",
+            gib(available),
+            gib(limit),
+            gib(device_total),
+            gib(needed - available).ceil(),
+        )
+    })
+}
+
+/// Page-locked share of the CUDA host tier. Windows (WDDM) fails device
+/// allocations once the GPU has locked too much host memory: on the 255 GB
+/// reference host 53.5 GiB of locked tier spans ran and 86 GiB ran out of
+/// CUDA memory. Neither the commit limit (150 GiB of pageable tier ran) nor
+/// DXGI's non-local budget (218 GB) explains that bound, so it stays a
+/// measured ceiling rather than one derived at startup.
+const DEFAULT_CUDA_TIER_PIN_BYTES: u64 = 32_000_000_000;
+
+fn configured_cuda_tier_pin_bytes(calibration: Option<&SavedCalibration>) -> Result<u64> {
+    let configured = crate::calibration::setting(calibration, "K3_CUDA_EXPERT_TIER_PIN_GB")?;
+    resolve_cuda_tier_pin_bytes(configured.as_deref())
+}
+
+fn resolve_cuda_tier_pin_bytes(configured: Option<&str>) -> Result<u64> {
+    let Some(raw) = configured.map(str::trim) else {
+        return Ok(DEFAULT_CUDA_TIER_PIN_BYTES);
+    };
+    raw.parse::<f64>()
+        .ok()
+        .filter(|gb| gb.is_finite() && *gb >= 0.0 && *gb <= 4096.0)
+        .map(|gb| (gb * 1e9) as u64)
+        .ok_or_else(|| {
+            DeltafinError::new("K3_CUDA_EXPERT_TIER_PIN_GB must be a decimal GB value in 0..=4096")
+        })
+}
+
+fn configured_cuda_expert_cache_ceiling() -> Result<Option<u32>> {
+    let configured = std::env::var_os("K3_CUDA_EXPERT_CACHE")
+        .map(|raw| {
+            raw.into_string().map_err(|_| {
+                DeltafinError::new("K3_CUDA_EXPERT_CACHE must be valid UTF-8: auto or an expert count")
+            })
+        })
+        .transpose()?;
+    resolve_cuda_expert_cache_ceiling(configured.as_deref())
+}
+
+/// `auto` (or unset) keeps the VRAM-envelope capacity; a count is a ceiling
+/// on it. VRAM the ceiling leaves unused flows to resident spine layers,
+/// because the budget is charged before residency selection runs.
+fn resolve_cuda_expert_cache_ceiling(configured: Option<&str>) -> Result<Option<u32>> {
+    match configured.map(str::trim) {
+        None | Some("auto") => Ok(None),
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|count| *count <= CUDA_EXPERT_CACHE_MAX_EXPERTS)
+            .map(Some)
+            .ok_or_else(|| {
+                DeltafinError::new(format!(
+                    "K3_CUDA_EXPERT_CACHE must be auto or an expert count in 0..={CUDA_EXPERT_CACHE_MAX_EXPERTS}"
+                ))
+            }),
+    }
 }
 
 fn resolve_complete_expert_union(configured: Option<&str>) -> Result<bool> {
@@ -5827,9 +6311,13 @@ fn execute_target_sequence(
     // 0's compute and both layers' spine binds. Same admission machinery,
     // same fail-soft ticket handling, same authoritative demand path.
     let mut pending_expert_prefetch = match (pilot_gate.as_deref_mut(), expert_prefetch_reader) {
-        (Some(gate), Some(reader)) => gate
-            .plan_sequence_start()
-            .and_then(|plan| try_schedule_expert_prefetch(experts, reader, plan)),
+        (Some(gate), Some(reader)) => gate.plan_sequence_start().and_then(|plan| {
+            if matches!(expert_backend, TargetExpertBackend::Auto | TargetExpertBackend::Cuda) {
+                try_schedule_cuda_expert_prefetch(experts, reader, plan, expert_pin_tier)
+            } else {
+                try_schedule_expert_prefetch(experts, reader, plan)
+            }
+        }),
         _ => None,
     };
     for (index, current) in layers.iter().enumerate() {
@@ -6055,6 +6543,83 @@ where
         drain(ticket);
     }
     submitted
+}
+
+/// Submit one-expert speculative reads for `plan`'s experts that the host
+/// tier does not already hold. Unlike the CPU/Metal path any number may be
+/// left, since tier-resident guesses need no read; `None` when none is.
+fn try_schedule_cuda_expert_prefetch(
+    experts: &RawExpertCorpus,
+    reader: &Reader,
+    plan: ExpertPrefetchPlan,
+    expert_pin_tier: Option<&ExpertPinTier>,
+) -> Option<ExpertPrefetchSet> {
+    let layer = plan.target_layer();
+    let mut tickets = Vec::with_capacity(plan.expert_ids().len());
+    for &expert in plan.expert_ids() {
+        if expert_pin_tier.is_some_and(|tier| tier.lookup(layer, expert).is_some()) {
+            continue;
+        }
+        match experts.try_submit_local_prefetch_one(reader, layer, expert) {
+            Ok(Some(ticket))
+                if ticket.layer() == layer
+                    && ticket.expert_ids() == [expert]
+                    && ticket.layout() == experts.layout() =>
+            {
+                tickets.push((expert, ticket));
+            }
+            // A full arena or any refusal ends the guesses here; those
+            // already submitted stay useful.
+            _ => break,
+        }
+    }
+    (!tickets.is_empty()).then_some(ExpertPrefetchSet {
+        target_layer: layer,
+        tickets,
+    })
+}
+
+/// Split a due prefetch against this layer's misses that must be read: the
+/// settled hits, ascending, and the cancelled losers, which the caller drains
+/// after its demand read. A hit whose read failed is dropped and becomes an
+/// ordinary demand miss.
+fn take_cuda_prefetch_hits(
+    prefetch: Option<ExpertPrefetchSet>,
+    layer: u32,
+    needed: &[u16],
+    experts: &RawExpertCorpus,
+) -> (Vec<ExpertUnionReadBatch>, Vec<(u16, ExpertUnionReadTicket)>) {
+    let Some(prefetch) = prefetch else {
+        return (Vec::new(), Vec::new());
+    };
+    if prefetch.target_layer != layer {
+        prefetch.cancel_and_drain();
+        return (Vec::new(), Vec::new());
+    }
+    let (hit_tickets, losers): (Vec<_>, Vec<_>) = prefetch
+        .tickets
+        .into_iter()
+        .partition(|(expert, _)| needed.contains(expert));
+    for (_, ticket) in &losers {
+        ticket.cancel_unclaimed();
+    }
+    let span_bytes = experts.layout().expert_span_bytes();
+    let mut hits = hit_tickets
+        .into_iter()
+        .filter_map(|(expert, ticket)| match ticket.wait() {
+            Ok(batch)
+                if batch.layer() == layer
+                    && batch.expert_ids() == [expert]
+                    && batch.layout() == experts.layout()
+                    && batch.buffers().other().len() == span_bytes =>
+            {
+                Some(batch)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    hits.sort_unstable_by_key(|batch| batch.expert_ids()[0]);
+    (hits, losers)
 }
 
 fn try_schedule_expert_prefetch(
@@ -6767,16 +7332,8 @@ fn finish_expert_mailbox(
             backend,
             TargetExpertBackend::Auto | TargetExpertBackend::Cuda
         ) {
-            if expert_prefetch_reader.is_some() || pending_expert_prefetch.is_some() {
-                return Err(DeltafinError::new(
-                    "CUDA expert planning cannot share the scattered host-prefetch path",
-                ));
-            }
-            if expert_pin_tier.is_some() {
-                return Err(DeltafinError::new(
-                    "CUDA expert planning cannot share the pinned host-span tier",
-                ));
-            }
+            let due_prefetch =
+                take_due_expert_prefetch(pending_expert_prefetch, mailbox.layer_index());
             let planning_started = profile.as_ref().map(|_| Instant::now());
             let plan = sequence.plan_expert_tile(
                 mailbox,
@@ -6798,35 +7355,107 @@ fn finish_expert_mailbox(
                     .saturating_add((tile.expert_ids().len() as u64).saturating_sub(misses));
             }
             let read_started = profile.as_ref().map(|_| Instant::now());
-            let misses = if plan.missing_experts().is_empty() {
+            // Misses the host tier holds upload straight from their spans;
+            // only the rest are read. Both stay in canonical miss order.
+            let layer = mailbox.layer_index();
+            let tier_spans: Vec<Option<Arc<PageAlignedSpan>>> = plan
+                .missing_experts()
+                .iter()
+                .map(|&expert| expert_pin_tier.and_then(|tier| tier.lookup(layer, expert)))
+                .collect();
+            let not_in_tier: Vec<u16> = plan
+                .missing_experts()
+                .iter()
+                .zip(&tier_spans)
+                .filter_map(|(&expert, span)| span.is_none().then_some(expert))
+                .collect();
+            // Misses read ahead during the previous layer take their span
+            // from the prefetch; wrong guesses still queued are cancelled.
+            let (prefetched, prefetch_losers) =
+                take_cuda_prefetch_hits(due_prefetch, layer, &not_in_tier, experts);
+            for batch in &prefetched {
+                promote_from_batch(expert_pin_tier, layer, batch);
+            }
+            let streamed: Vec<u16> = not_in_tier
+                .iter()
+                .copied()
+                .filter(|expert| {
+                    prefetched
+                        .binary_search_by_key(expert, |batch| batch.expert_ids()[0])
+                        .is_err()
+                })
+                .collect();
+            let misses = if streamed.is_empty() {
                 None
             } else {
-                let batch = experts.read_union(
-                    expert_reader,
-                    mailbox.layer_index(),
-                    plan.missing_experts(),
-                )?;
-                if batch.layer() != mailbox.layer_index()
-                    || batch.expert_ids() != plan.missing_experts()
+                let batch = experts.read_union(expert_reader, layer, &streamed)?;
+                if batch.layer() != layer
+                    || batch.expert_ids() != streamed.as_slice()
                     || batch.layout() != ExpertStorageLayout::RawV1
                 {
                     return Err(DeltafinError::new(
                         "CUDA expert-plan reader returned a stale layer, miss set, or layout",
                     ));
                 }
+                promote_from_batch(expert_pin_tier, layer, &batch);
                 Some(batch)
             };
+            // Losers already inside a read finish only now, after the demand
+            // read they could have delayed; their slots return to the arena.
+            for (_, ticket) in prefetch_losers {
+                ticket.drain_cancelled();
+            }
+            // Start the next layer's guesses before this layer's kernels, so
+            // they read through the kernels and the next spine bind.
+            let final_tile = first_row
+                .checked_add(tile.row_count)
+                .is_some_and(|end| end == mailbox.position_count());
+            if final_tile && pending_expert_prefetch.is_none() {
+                if let (Some(reader), Some(gate)) =
+                    (expert_prefetch_reader, pilot_gate.as_deref_mut())
+                {
+                    *pending_expert_prefetch = gate.admit(layer, None).and_then(|plan| {
+                        try_schedule_cuda_expert_prefetch(experts, reader, plan, expert_pin_tier)
+                    });
+                }
+            }
             add_profile_elapsed(profile.as_deref_mut(), read_started, |profile| {
                 &mut profile.authoritative_expert_read_prefetch_ns
             });
             let kernel_started = profile.as_ref().map(|_| Instant::now());
-            sequence.finish_planned_expert_tile(
-                mailbox,
-                plan,
-                misses
+            if tier_spans.iter().all(Option::is_none) && prefetched.is_empty() {
+                sequence.finish_planned_expert_tile(
+                    mailbox,
+                    plan,
+                    misses
+                        .as_ref()
+                        .map_or(&[][..], |batch| batch.buffers().other()),
+                )?;
+            } else {
+                let span_bytes = experts.layout().expert_span_bytes();
+                let streamed_bytes = misses
                     .as_ref()
-                    .map_or(&[][..], |batch| batch.buffers().other()),
-            )?;
+                    .map_or(&[][..], |batch| batch.buffers().other());
+                let mut next_streamed = streamed_bytes.chunks_exact(span_bytes);
+                let spans = plan
+                    .missing_experts()
+                    .iter()
+                    .zip(&tier_spans)
+                    .map(|(expert, span)| match span {
+                        Some(span) => Some(&span[..]),
+                        None => match prefetched
+                            .binary_search_by_key(expert, |batch| batch.expert_ids()[0])
+                        {
+                            Ok(index) => Some(prefetched[index].buffers().other()),
+                            Err(_) => next_streamed.next(),
+                        },
+                    })
+                    .collect::<Option<Vec<&[u8]>>>()
+                    .ok_or_else(|| {
+                        DeltafinError::new("CUDA expert-plan streamed misses ran short")
+                    })?;
+                sequence.finish_planned_expert_tile_spans(mailbox, plan, &spans)?;
+            }
             add_profile_elapsed(profile.as_deref_mut(), kernel_started, |profile| {
                 &mut profile.expert_kernel_ns
             });
@@ -7318,6 +7947,7 @@ fn print_run_stats(
     started: Instant,
     homes: Option<&StorageHomes>,
     storage: StorageBytes,
+    pin_tier: Option<&ExpertPinTier>,
 ) {
     let elapsed = started.elapsed().as_secs_f64();
     let tokens_per_second = if elapsed > 0.0 {
@@ -7377,6 +8007,23 @@ fn print_run_stats(
     }
     if let Some(emulator) = crate::storage_emulation::DeviceEmulator::global() {
         emulator.print_report();
+    }
+    if let Some(tier) = pin_tier {
+        let hits = tier.hits().saturating_sub(counters.pin_hits_at_start);
+        eprintln!(
+            "[stats] expert pin tier: {} of {} candidates resident ({:.1} GiB), {hits} hits this run ({:.1} per token)",
+            tier.resident_experts(),
+            tier.candidate_count(),
+            tier.resident_bytes() as f64 / (1_u64 << 30) as f64,
+            if counters.generated_tokens == 0 {
+                0.0
+            } else {
+                hits as f64 / counters.generated_tokens as f64
+            },
+        );
+    }
+    if let Some(load) = &counters.load {
+        load.print_summary();
     }
     if counters.target_profile.chunks != 0 {
         let totals = counters.target_profile.layer_totals();
@@ -7790,9 +8437,14 @@ fn context_growth_budget(model: &ModelSpec) -> Result<ContextGrowthBudget> {
         .ok_or_else(|| DeltafinError::new("initial MLA cache budget overflows u64"))?;
     let model_max_context_tokens = u64::try_from(model.max_position_embeddings)
         .map_err(|_| DeltafinError::new("model context bound does not fit u64"))?;
+    // A DSA target (K3.1) is exact under dense MLA only while its sparse
+    // top-k selects every position; beyond that the unimplemented indexer
+    // would choose, so the bound fails closed there.
+    let exact_context_tokens = u64::try_from(model.exact_context_tokens())
+        .map_err(|_| DeltafinError::new("model exact context bound does not fit u64"))?;
     let admitted_expanded_context_tokens = (K3_MLA_STORAGE_BUDGET_PER_LAYER_BYTES
         / bytes_per_layer_token)
-        .min(model_max_context_tokens);
+        .min(exact_context_tokens);
     if admitted_expanded_context_tokens < K3_MLA_INITIAL_CAPACITY {
         return Err(DeltafinError::new(
             "expanded MLA storage budget cannot admit its initial capacity",
@@ -7835,6 +8487,38 @@ struct CudaExpertCacheBudget {
     /// Bytes charged into residency's fixed provider costs so the resident
     /// spine prefix can only claim VRAM the expert cache will not use.
     charged_provider_bytes: u64,
+    /// Capacity the envelope allowed but the automatic rule gave to the spine.
+    auto_released_experts: u32,
+}
+
+impl CudaExpertCacheBudget {
+    /// Apply `K3_CUDA_EXPERT_CACHE`. An explicit count is a ceiling on the
+    /// envelope's capacity. `auto` keeps the cache only when it can hold one
+    /// token's whole routed set: the cache admits every miss into one global
+    /// LRU, and the 92 layers run in order, so between two uses of an expert
+    /// on consecutive tokens the rest of the token's ~1,472 entries are
+    /// inserted. A smaller cache evicts every entry before its reuse (0
+    /// cross-token hits measured at 393 entries), while its VRAM as resident
+    /// spine layers made decode 11% faster. A card too small for one token's
+    /// experts (~24 GiB) cannot hold the 54 GB int8 spine either, so the
+    /// released VRAM always finds spine layers to take it.
+    fn with_ceiling(self, ceiling: Option<u32>) -> Self {
+        let full_token = CUDA_EXPERT_CACHE_MAX_EXPERTS;
+        let (capacity, auto_released_experts) = match ceiling {
+            Some(ceiling) => (self.policy.capacity_experts.min(ceiling), 0),
+            None if self.policy.capacity_experts < full_token => (0, self.policy.capacity_experts),
+            None => (self.policy.capacity_experts, 0),
+        };
+        Self {
+            policy: CudaExpertCachePolicy {
+                capacity_experts: capacity,
+                ..self.policy
+            },
+            charged_provider_bytes: u64::from(capacity)
+                * crate::experts::K3_EXPERT_SOURCE_BYTES as u64,
+            auto_released_experts,
+        }
+    }
 }
 
 /// Split discrete VRAM between the CUDA expert cache and every other
@@ -7864,6 +8548,7 @@ fn plan_cuda_expert_cache_budget(
             reserve_bytes: 0,
         },
         charged_provider_bytes: 0,
+        auto_released_experts: 0,
     };
     let (Some(total), Some(available)) = (snapshot.total_bytes, snapshot.available_bytes) else {
         // Without trustworthy discrete accounting residency also selects
@@ -7896,6 +8581,7 @@ fn plan_cuda_expert_cache_budget(
             reserve_bytes: reserve,
         },
         charged_provider_bytes: u64::from(capacity) * span,
+        auto_released_experts: 0,
     })
 }
 
@@ -8330,6 +9016,106 @@ mod tests {
         .unwrap();
         assert!(squeezed.policy.capacity_experts > 0);
         assert!(squeezed.policy.capacity_experts < budget.policy.capacity_experts);
+
+        // A ceiling lowers capacity and the charge with it; it never raises
+        // capacity above the envelope.
+        let span = crate::experts::K3_EXPERT_SOURCE_BYTES as u64;
+        let capped = budget.with_ceiling(Some(10));
+        assert_eq!(capped.policy.capacity_experts, 10);
+        assert_eq!(capped.charged_provider_bytes, 10 * span);
+        assert_eq!(capped.policy.reserve_bytes, budget.policy.reserve_bytes);
+        let off = budget.with_ceiling(Some(0));
+        assert_eq!((off.policy.capacity_experts, off.charged_provider_bytes), (0, 0));
+        let above = squeezed.with_ceiling(Some(CUDA_EXPERT_CACHE_MAX_EXPERTS));
+        assert_eq!(above.policy.capacity_experts, squeezed.policy.capacity_experts);
+        assert_eq!(
+            budget
+                .with_ceiling(Some(CUDA_EXPERT_CACHE_MAX_EXPERTS))
+                .policy,
+            budget.policy
+        );
+
+        // Auto keeps a cache that holds one token's routed set and releases a
+        // smaller one, whose LRU would evict every entry before its reuse.
+        let auto_large = large.with_ceiling(None);
+        assert_eq!(auto_large.policy, large.policy);
+        assert_eq!(auto_large.auto_released_experts, 0);
+        let auto_small = budget.with_ceiling(None);
+        assert!(budget.policy.capacity_experts < CUDA_EXPERT_CACHE_MAX_EXPERTS);
+        assert_eq!(
+            (
+                auto_small.policy.capacity_experts,
+                auto_small.charged_provider_bytes
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            auto_small.auto_released_experts,
+            budget.policy.capacity_experts
+        );
+        assert_eq!(auto_small.policy.reserve_bytes, budget.policy.reserve_bytes);
+        assert_eq!(starved.with_ceiling(None).auto_released_experts, 0);
+    }
+
+    #[test]
+    fn commit_headroom_warns_only_below_the_card_plus_headroom() {
+        let gib = 1_u64 << 30;
+        assert!(commit_headroom_warning(200 * gib, 270 * gib, 16 * gib).is_none());
+        assert!(commit_headroom_warning(24 * gib, 270 * gib, 16 * gib).is_none());
+        let text = commit_headroom_warning(20 * gib, 64 * gib, 16 * gib).unwrap();
+        assert!(text.contains("20.0 GiB of commit left"), "{text}");
+        assert!(text.contains("at least 4 GiB more"), "{text}");
+    }
+
+    #[test]
+    fn cuda_tier_pin_budget_defaults_and_bounds() {
+        assert_eq!(resolve_cuda_tier_pin_bytes(None).unwrap(), DEFAULT_CUDA_TIER_PIN_BYTES);
+        assert_eq!(resolve_cuda_tier_pin_bytes(Some("0")).unwrap(), 0);
+        assert_eq!(resolve_cuda_tier_pin_bytes(Some("1.5")).unwrap(), 1_500_000_000);
+        assert!(resolve_cuda_tier_pin_bytes(Some("-1")).is_err());
+        assert!(resolve_cuda_tier_pin_bytes(Some("nan")).is_err());
+        assert!(resolve_cuda_tier_pin_bytes(Some("lots")).is_err());
+    }
+
+    #[test]
+    fn cpu_experts_beside_cuda_follow_only_an_automatic_backend() {
+        use ResolvedExpertBackend::{Cpu, Cuda, CudaAuto};
+        let auto = ExpertBackendRequest::Auto;
+        assert_eq!(resolve_cuda_experts(None, CudaAuto, auto).unwrap(), CudaAuto);
+        assert_eq!(resolve_cuda_experts(Some("gpu"), CudaAuto, auto).unwrap(), CudaAuto);
+        assert_eq!(resolve_cuda_experts(Some(" cpu"), CudaAuto, auto).unwrap(), Cpu);
+        let explicit = ExpertBackendRequest::Cuda;
+        assert_eq!(resolve_cuda_experts(Some("cpu"), Cuda, explicit).unwrap(), Cuda);
+        assert!(resolve_cuda_experts(Some("on"), CudaAuto, auto).is_err());
+    }
+
+    #[test]
+    fn cpu_experts_beside_cuda_read_ahead_only_through_the_cuda_reader() {
+        use ResolvedExpertBackend::{Cpu, CudaAuto};
+        assert!(expert_prefetch_expected(Cpu, Device::Cpu, false, 0));
+        assert!(!expert_prefetch_expected(Cpu, Device::Cuda(0), false, 0));
+        assert!(!expert_prefetch_expected(CudaAuto, Device::Cuda(0), false, 0));
+        assert!(expert_prefetch_expected(CudaAuto, Device::Cuda(0), true, 0));
+        assert!(!expert_prefetch_expected(Cpu, Device::Cpu, false, 1));
+    }
+
+    #[test]
+    fn cuda_expert_tier_is_opt_in() {
+        assert!(!resolve_cuda_expert_tier(None).unwrap());
+        assert!(!resolve_cuda_expert_tier(Some("off")).unwrap());
+        assert!(resolve_cuda_expert_tier(Some(" on")).unwrap());
+        assert!(resolve_cuda_expert_tier(Some("1")).is_err());
+    }
+
+    #[test]
+    fn cuda_expert_cache_ceiling_accepts_auto_or_a_bounded_count() {
+        assert_eq!(resolve_cuda_expert_cache_ceiling(None).unwrap(), None);
+        assert_eq!(resolve_cuda_expert_cache_ceiling(Some("auto")).unwrap(), None);
+        assert_eq!(resolve_cuda_expert_cache_ceiling(Some(" 0 ")).unwrap(), Some(0));
+        assert_eq!(resolve_cuda_expert_cache_ceiling(Some("1472")).unwrap(), Some(1472));
+        assert!(resolve_cuda_expert_cache_ceiling(Some("1473")).is_err());
+        assert!(resolve_cuda_expert_cache_ceiling(Some("-1")).is_err());
+        assert!(resolve_cuda_expert_cache_ceiling(Some("off")).is_err());
     }
 
     #[test]
@@ -9119,6 +9905,21 @@ mod tests {
             stop_after_transaction(Some(StopReason::MaxNew), true),
             Some(StopReason::Interrupted)
         );
+    }
+
+    #[test]
+    fn calibrated_read_threads_yield_to_explicit_values_and_auto() {
+        let parse = crate::config::parse_spine_read_threads;
+        let name = "K3_TEST_UNSET_CALIBRATED_READ_THREADS";
+        let saved = |value: &str| SavedCalibration {
+            settings: [(name.to_owned(), value.to_owned())].into(),
+            date: String::new(),
+        };
+        assert_eq!(calibrated_read_threads(None, None, name, parse).unwrap(), None);
+        assert_eq!(calibrated_read_threads(None, Some(&saved("8")), name, parse).unwrap(), Some(8));
+        assert_eq!(calibrated_read_threads(Some(3), Some(&saved("8")), name, parse).unwrap(), Some(3));
+        assert_eq!(calibrated_read_threads(None, Some(&saved("auto")), name, parse).unwrap(), None);
+        assert!(calibrated_read_threads(None, Some(&saved("99")), name, parse).is_err());
     }
 
     #[test]
@@ -10357,8 +11158,8 @@ mod tests {
     #[test]
     fn spine_reader_override_is_explicit_and_hard_bounded() {
         assert_eq!(crate::config::parse_spine_read_threads("1").unwrap(), 1);
-        assert_eq!(crate::config::parse_spine_read_threads("16").unwrap(), 16);
-        for rejected in ["", "0", "17", "-1", "six"] {
+        assert_eq!(crate::config::parse_spine_read_threads("32").unwrap(), 32);
+        for rejected in ["", "0", "33", "-1", "six"] {
             assert!(crate::config::parse_spine_read_threads(rejected).is_err());
         }
         assert_eq!(
@@ -10473,12 +11274,12 @@ mod tests {
         assert!(!eagle3_selected(&config, &root, Device::Cpu));
         assert!(!eagle3_selected(&config, missing, Device::Mps));
         assert_eq!(
-            draft_slot_provider_reserve(&config, &root, Device::Mps, 8_192).unwrap(),
+            draft_slot_provider_reserve(&config, &root, Device::Mps, 8_192, crate::k3_source::TargetModel::K3).unwrap(),
             eagle3_provider::provider_reserve(8_192).unwrap()
         );
         // Without EAGLE the slot falls back to DSpark's own eligibility.
         assert_eq!(
-            draft_slot_provider_reserve(&config, missing, Device::Mps, 8_192).unwrap(),
+            draft_slot_provider_reserve(&config, missing, Device::Mps, 8_192, crate::k3_source::TargetModel::K3).unwrap(),
             0
         );
 

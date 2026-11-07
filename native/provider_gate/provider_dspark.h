@@ -34,11 +34,17 @@ struct DSparkShape {
   double rope_beta_slow = 0.0;
   double rope_mscale = 0.0;
   double rope_mscale_all_dim = 0.0;
+  /* Query rows see the cache and only themselves and earlier query rows. */
+  bool causal_query_block = false;
 
   [[nodiscard]] static DSparkShape k3();
+  [[nodiscard]] static DSparkShape k31();
   [[nodiscard]] static DSparkShape small_canary();
   void validate() const;
   [[nodiscard]] bool is_exact_k3() const;
+  [[nodiscard]] bool is_exact_k31() const;
+  /* Either pinned production draft; false for test canaries. */
+  [[nodiscard]] bool is_exact_production() const;
   [[nodiscard]] std::int64_t query_head_dim() const;
   [[nodiscard]] std::int64_t target_context_width() const;
 };

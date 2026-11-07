@@ -10,11 +10,12 @@ Usage:\n\
   deltafin [run] [OPTIONS]\n\
   deltafin serve [OPTIONS]\n\
   deltafin benchmark [OPTIONS]\n\
+  deltafin calibrate [OPTIONS]\n\
   deltafin doctor [--runtime-only | --model-root PATH]\n\
   deltafin upgrade\n\
-  deltafin setup [--dry-run | --check] [--full | --stream] [--include-qwen] [--workers N] [--model-root PATH]\n\
-  deltafin setup-dspark [--check | --audit-only] [--destination PATH]\n\
-  deltafin setup-k3 (--meta-only | --check) [--model-root PATH]\n\
+  deltafin setup [--dry-run | --check] [--full | --stream] [--target k3|k3.1] [--include-qwen] [--workers N] [--model-root PATH]\n\
+  deltafin setup-dspark [--check | --audit-only] [--target k3|k3.1] [--destination PATH]\n\
+  deltafin setup-k3 (--meta-only | --check) [--target k3|k3.1] [--model-root PATH]\n\
   deltafin setup-qwen [--check] [--model-root PATH]\n\
   deltafin fetch-weights [OPTIONS]\n\
   deltafin warm-expert-cache [OPTIONS]\n\
@@ -36,7 +37,7 @@ Run options:\n\
   --model-root PATH      Deltafin install/model root (default: current directory)\n\
   --device DEVICE        auto, cpu, mps, cuda, or cuda:N (K3_DEV fallback)\n\
   --spine FORMAT         auto/int8 = quantized row-int8 default; bf16 = original weights, explicit\n\
-  --spine-read-threads N Override bounded spine readers (1..=16; K3_SPINE_READ_THREADS fallback)\n\
+  --spine-read-threads N Override bounded spine readers (1..=32; K3_SPINE_READ_THREADS fallback)\n\
   --expert-backend NAME  auto, cpu, metal, or cuda (K3_MOE fallback)\n\
   -h, --help             Show this help\n\
   -V, --version          Show the binary version\n\
@@ -55,7 +56,7 @@ Serve options:\n\
   --model-root PATH      Deltafin install/model root (default: current directory)\n\
   --device DEVICE        auto, cpu, mps, cuda, or cuda:N (K3_DEV fallback)\n\
   --spine FORMAT         auto/int8 = quantized row-int8 default; bf16 = original weights, explicit\n\
-  --spine-read-threads N Override bounded spine readers (1..=16; K3_SPINE_READ_THREADS fallback)\n\
+  --spine-read-threads N Override bounded spine readers (1..=32; K3_SPINE_READ_THREADS fallback)\n\
   --expert-backend NAME  auto, cpu, metal, or cuda (K3_MOE fallback)\n\
 \n\
 Benchmark options:\n\
@@ -74,6 +75,16 @@ Benchmark options:\n\
   --keep-going           Continue after an invalid run\n\
   --model-root PATH      Deltafin install/model root (default: current directory)\n\
 \n\
+Calibrate options (measure machine-dependent settings, save winners for this host):\n\
+  --knob NAME            Calibrate only NAME (repeatable; default: all; known: cuda-experts, cuda-tier, cuda-spine-stage, cuda-expert-prefetch, spine-read-threads, expert-read-threads)\n\
+  --rounds N             Runs per value, in alternating order (default: 3)\n\
+  --max-new N            Generated tokens per run (default: 48)\n\
+  --warmup-steps N       Decode steps excluded from the speed (default: 8)\n\
+  --device DEVICE        Device for the runs (default: auto)\n\
+  --timeout SECONDS      Kill a run after this long; it then loses (default: 3600)\n\
+  --dry-run              Measure and print, save nothing\n\
+  --model-root PATH      Deltafin install/model root (default: current directory)\n\
+\n\
 Doctor options:\n\
   --runtime-only         Validate the host, binary, providers and native canaries without opening model data\n\
   --model-root PATH      Deltafin install/model root (default: DELTAFIN_ROOT or current directory)\n\
@@ -88,7 +99,8 @@ Pack-spine options:\n\
 Setup-dspark options:\n\
   --check                Verify an installed checkpoint without network access\n\
   --audit-only           Audit pinned remote metadata/header without tensor payload\n\
-  --destination PATH     Install/check directory (default: DELTAFIN_ROOT/k3-draft-dspark)\n\
+  --target k3|k3.1       Draft for this target (default: the installed target, else k3)\n\
+  --destination PATH     Install/check directory (default: DELTAFIN_ROOT/k3-draft-dspark, or k31-draft-dspark for k3.1)\n\
 \n\
 Setup options:\n\
   --full                 Require the complete local expert pool (fastest inference)\n\
@@ -96,6 +108,7 @@ Setup options:\n\
                          With neither flag, choose full when disk allows, else stream\n\
   --dry-run              Plan exact downloads and peak disk use without network or writes\n\
   --check                Audit that the capacity-selected installation is complete\n\
+  --target k3|k3.1       Target checkpoint: Kimi K3 (default) or Kimi K3.1 Pro\n\
   --include-qwen         Also install/check the optional raw-completion Qwen assistants\n\
   --workers N            Parallel HTTPS transfers (default: 8, maximum: 16)\n\
   --model-root PATH      Install root (default: DELTAFIN_ROOT or current directory)\n\
@@ -103,6 +116,8 @@ Setup options:\n\
 Setup-k3 options:\n\
   --meta-only            Install only pinned inert K3 metadata and tensor inventory\n\
   --check                Verify installed K3 metadata without network access\n\
+  --target k3|k3.1       Target checkpoint: Kimi K3 (default) or Kimi K3.1 Pro;\n\
+                         with --check, also require that target to be installed\n\
   --model-root PATH      Install root (default: DELTAFIN_ROOT or current directory)\n\
 \n\
 Setup-qwen options:\n\
@@ -115,6 +130,7 @@ Fetch-weights options:\n\
   --experts-only         Install only all 92 x 896 canonical routed experts\n\
   --layers SPEC          Install selected expert layers, e.g. 1-40,45,92 (implies experts-only)\n\
   --workers N            Parallel HTTPS transfers (default: 8, maximum: 16)\n\
+  --from-local DIR       Read the pinned shards from a local download (hf download --local-dir) instead of HTTPS; every shard header is checked against the pinned inventory first\n\
   --model-root PATH      Install root (default: DELTAFIN_ROOT or current directory)\n\
 \n\
 Warm-expert-cache options:\n\
@@ -155,6 +171,8 @@ pub struct SetupDSparkArgs {
     pub check: bool,
     pub audit_only: bool,
     pub destination: Option<PathBuf>,
+    /// Draft for this target; `None` follows the installed target.
+    pub target: Option<&'static crate::k3_source::TargetSource>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -165,6 +183,8 @@ pub struct SetupArgs {
     pub include_qwen: bool,
     pub workers: usize,
     pub model_root: Option<PathBuf>,
+    /// `None` keeps the installed target (or K3 on a fresh root).
+    pub target: Option<&'static crate::k3_source::TargetSource>,
 }
 
 impl Default for SetupArgs {
@@ -176,6 +196,7 @@ impl Default for SetupArgs {
             include_qwen: false,
             workers: crate::weight_fetch::DEFAULT_PARALLEL_TRANSFERS,
             model_root: None,
+            target: None,
         }
     }
 }
@@ -185,6 +206,7 @@ pub struct SetupK3Args {
     pub meta_only: bool,
     pub check: bool,
     pub model_root: Option<PathBuf>,
+    pub target: Option<&'static crate::k3_source::TargetSource>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -242,6 +264,7 @@ pub struct FetchWeightsArgs {
     pub layers: Option<Vec<u32>>,
     pub workers: usize,
     pub model_root: Option<PathBuf>,
+    pub from_local: Option<PathBuf>,
 }
 
 /// Copy the int8 spine and the hottest experts onto another drive for
@@ -299,6 +322,7 @@ impl Default for FetchWeightsArgs {
             layers: None,
             workers: crate::weight_fetch::DEFAULT_PARALLEL_TRANSFERS,
             model_root: None,
+            from_local: None,
         }
     }
 }
@@ -450,6 +474,7 @@ pub enum Command {
     Run(RunArgs),
     Serve(ServeArgs),
     Benchmark(BenchmarkArgs),
+    Calibrate(CalibrateArgs),
     Setup(SetupArgs),
     PackSpine(PackSpineArgs),
     SetupDSpark(SetupDSparkArgs),
@@ -512,6 +537,9 @@ where
     } else if values.first().is_some_and(|value| value == "benchmark") {
         values.remove(0);
         return parse_benchmark(&values).map(Command::Benchmark);
+    } else if values.first().is_some_and(|value| value == "calibrate") {
+        values.remove(0);
+        return parse_calibrate(&values).map(Command::Calibrate);
     } else if values.first().is_some_and(|value| value == "setup") {
         values.remove(0);
         return parse_setup(&values).map(Command::Setup);
@@ -637,6 +665,7 @@ fn is_subcommand(value: &str) -> bool {
         "run"
             | "serve"
             | "benchmark"
+            | "calibrate"
             | "doctor"
             | "upgrade"
             | "setup"
@@ -677,6 +706,81 @@ fn parse_doctor(values: &[String]) -> Result<DoctorArgs> {
         ));
     }
     Ok(doctor)
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CalibrateArgs {
+    pub knobs: Vec<String>,
+    pub rounds: usize,
+    pub max_new_tokens: u64,
+    pub warmup_steps: usize,
+    pub device: Option<String>,
+    pub timeout_ns: u64,
+    pub dry_run: bool,
+    pub model_root: Option<PathBuf>,
+}
+
+impl Default for CalibrateArgs {
+    fn default() -> Self {
+        Self {
+            knobs: Vec::new(),
+            rounds: 3,
+            max_new_tokens: 48,
+            warmup_steps: 8,
+            device: None,
+            timeout_ns: 3_600_000_000_000,
+            dry_run: false,
+            model_root: None,
+        }
+    }
+}
+
+fn parse_calibrate(values: &[String]) -> Result<CalibrateArgs> {
+    let mut calibrate = CalibrateArgs::default();
+    let mut index = 0;
+    while index < values.len() {
+        let option = values[index].as_str();
+        match option {
+            "--knob" => calibrate.knobs.push(take_value(values, &mut index, option)?),
+            "--rounds" => {
+                let value = positive_u64(&take_value(values, &mut index, option)?, "--rounds")?;
+                calibrate.rounds = usize::try_from(value)
+                    .map_err(|_| DeltafinError::new("--rounds does not fit this host"))?;
+            }
+            "--max-new" => {
+                calibrate.max_new_tokens =
+                    positive_u64(&take_value(values, &mut index, option)?, "--max-new")?;
+            }
+            "--warmup-steps" => {
+                let raw = take_value(values, &mut index, option)?;
+                calibrate.warmup_steps = raw.parse::<usize>().map_err(|_| {
+                    DeltafinError::new("--warmup-steps must be a non-negative integer")
+                })?;
+            }
+            "--device" => calibrate.device = Some(take_value(values, &mut index, option)?),
+            "--timeout" | "--timeout-seconds" => {
+                calibrate.timeout_ns =
+                    positive_duration_ns(&take_value(values, &mut index, option)?, "--timeout")?;
+            }
+            "--dry-run" => calibrate.dry_run = true,
+            "--model-root" => {
+                calibrate.model_root = Some(take_value(values, &mut index, option)?.into());
+            }
+            "-h" | "--help" => return Err(DeltafinError::new(HELP)),
+            _ => {
+                return Err(DeltafinError::new(format!(
+                    "unknown calibrate argument {option:?}; run deltafin --help"
+                )));
+            }
+        }
+        index += 1;
+    }
+    if u64::try_from(calibrate.warmup_steps).map_or(true, |steps| steps >= calibrate.max_new_tokens) {
+        return Err(DeltafinError::new(
+            "--warmup-steps must be below --max-new, or no decode step is left to measure",
+        ));
+    }
+    Ok(calibrate)
 }
 
 fn parse_benchmark(values: &[String]) -> Result<BenchmarkArgs> {
@@ -886,6 +990,9 @@ fn parse_setup(values: &[String]) -> Result<SetupArgs> {
                 setup.mode = crate::one_shot_setup::SetupMode::Stream;
             }
             "--include-qwen" => setup.include_qwen = true,
+            "--target" => {
+                setup.target = Some(parse_target(take_value(values, &mut index, option)?)?);
+            }
             "--workers" => {
                 let raw = take_value(values, &mut index, option)?;
                 setup.workers = raw.parse::<usize>().map_err(|_| {
@@ -1037,6 +1144,12 @@ fn parse_fetch_weights(values: &[String]) -> Result<FetchWeightsArgs> {
             }
             "--model-root" => {
                 fetch.model_root = Some(take_value(values, &mut index, option)?.into());
+            }
+            "--from-local" => {
+                if fetch.from_local.is_some() {
+                    return Err(DeltafinError::new("--from-local may be supplied only once"));
+                }
+                fetch.from_local = Some(take_value(values, &mut index, option)?.into());
             }
             "-h" | "--help" => return Err(DeltafinError::new(HELP)),
             _ => {
@@ -1309,6 +1422,7 @@ fn parse_setup_k3(values: &[String]) -> Result<SetupK3Args> {
         meta_only: false,
         check: false,
         model_root: None,
+        target: None,
     };
     let mut index = 0;
     while index < values.len() {
@@ -1316,6 +1430,9 @@ fn parse_setup_k3(values: &[String]) -> Result<SetupK3Args> {
         match option {
             "--meta-only" => setup.meta_only = true,
             "--check" => setup.check = true,
+            "--target" => {
+                setup.target = Some(parse_target(take_value(values, &mut index, option)?)?);
+            }
             "--model-root" => {
                 setup.model_root = Some(take_value(values, &mut index, option)?.into());
             }
@@ -1335,6 +1452,10 @@ fn parse_setup_k3(values: &[String]) -> Result<SetupK3Args> {
     Ok(setup)
 }
 
+fn parse_target(value: impl AsRef<str>) -> Result<&'static crate::k3_source::TargetSource> {
+    crate::k3_source::TargetSource::for_cli_name(value.as_ref())
+}
+
 fn parse_setup_dspark(values: &[String]) -> Result<SetupDSparkArgs> {
     let mut setup = SetupDSparkArgs::default();
     let mut index = 0;
@@ -1345,6 +1466,12 @@ fn parse_setup_dspark(values: &[String]) -> Result<SetupDSparkArgs> {
             "--audit-only" => setup.audit_only = true,
             "--destination" => {
                 setup.destination = Some(take_value(values, &mut index, option)?.into());
+            }
+            "--target" => {
+                if setup.target.is_some() {
+                    return Err(DeltafinError::new("--target may be supplied only once"));
+                }
+                setup.target = Some(parse_target(take_value(values, &mut index, option)?)?);
             }
             _ => {
                 return Err(DeltafinError::new(format!(
@@ -1598,7 +1725,7 @@ mod tests {
         };
         assert_eq!(serve.spine_read_threads, Some(3));
 
-        for invalid in ["0", "17", "many"] {
+        for invalid in ["0", "33", "many"] {
             assert!(parse(["deltafin", "run", "--spine-read-threads", invalid]).is_err());
             assert!(parse(["deltafin", "serve", "--spine-read-threads", invalid]).is_err());
         }
@@ -1981,8 +2108,19 @@ mod tests {
                 check: true,
                 audit_only: false,
                 destination: Some(PathBuf::from("/model/dspark")),
+                target: None,
             })
         );
+        let Command::SetupDSpark(k31) =
+            parse(["deltafin", "setup-dspark", "--target", "k3.1"]).unwrap()
+        else {
+            panic!("expected setup-dspark command")
+        };
+        assert_eq!(
+            k31.target.map(|target| target.model),
+            Some(crate::k3_source::TargetModel::K31Pro)
+        );
+        assert!(parse(["deltafin", "setup-dspark", "--target", "k4"]).is_err());
         assert!(parse(["deltafin", "setup-dspark", "--check", "--audit-only",]).is_err());
     }
 
@@ -2007,6 +2145,7 @@ mod tests {
                 include_qwen: true,
                 workers: 4,
                 model_root: Some(PathBuf::from("/model")),
+                target: None,
             })
         );
         assert!(parse(["deltafin", "setup", "--dry-run", "--check"]).is_err());
@@ -2038,6 +2177,7 @@ mod tests {
                 meta_only: true,
                 check: false,
                 model_root: Some(PathBuf::from("/model")),
+                target: None,
             })
         );
         assert_eq!(
@@ -2046,8 +2186,24 @@ mod tests {
                 meta_only: false,
                 check: true,
                 model_root: None,
+                target: None,
             })
         );
+        assert_eq!(
+            parse(["deltafin", "setup-k3", "--meta-only", "--target", "k3.1"]).unwrap(),
+            Command::SetupK3(SetupK3Args {
+                meta_only: true,
+                check: false,
+                model_root: None,
+                target: Some(&crate::k3_source::K31_PRO_SOURCE),
+            })
+        );
+        let Command::Setup(setup) = parse(["deltafin", "setup", "--target", "k3"]).unwrap() else {
+            panic!("setup did not parse");
+        };
+        assert_eq!(setup.target, Some(&crate::k3_source::K3_SOURCE));
+        assert!(parse(["deltafin", "setup-k3", "--meta-only", "--target", "k4"]).is_err());
+        assert!(parse(["deltafin", "setup-k3", "--meta-only", "--target"]).is_err());
         assert!(parse(["deltafin", "setup-k3"]).is_err());
         assert!(parse(["deltafin", "setup-k3", "--meta-only", "--check"]).is_err());
     }
@@ -2104,7 +2260,25 @@ mod tests {
                 layers: None,
                 workers: 4,
                 model_root: Some(PathBuf::from("/model")),
+                from_local: None,
             })
+        );
+        let Command::FetchWeights(local) =
+            parse(["deltafin", "fetch-weights", "--from-local", "/hf/k31"]).unwrap()
+        else {
+            panic!("expected fetch-weights command")
+        };
+        assert_eq!(local.from_local, Some(PathBuf::from("/hf/k31")));
+        assert!(
+            parse([
+                "deltafin",
+                "fetch-weights",
+                "--from-local",
+                "/a",
+                "--from-local",
+                "/b",
+            ])
+            .is_err()
         );
         assert!(
             parse([

@@ -20,7 +20,7 @@ use half::f16;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DeltafinError, Result};
-use crate::inventory::{K3Inventory, PINNED_INVENTORY_SHA256, TensorRecord, safe_tensor_path};
+use crate::inventory::{K3Inventory, TensorRecord, safe_tensor_path};
 use crate::packfile::{Digest, DigestState, digest_open_file};
 use crate::trusted_download::{fsync_directory, publish_hard_link, secure_create_new};
 use crate::sys::fs::{self as sys_fs, Open};
@@ -38,7 +38,11 @@ const LOCK_NAME: &str = ".spine-int8-convert.lock";
 const RECEIPT_SUFFIX: &str = ".row-i8.json";
 const MAX_RECEIPT_BYTES: u64 = 16 << 10;
 const MAX_ROW_BYTES: u64 = 256 << 20;
-const EXCLUDED_NAME_PARTS: [&str; 9] = [
+const EXCLUDED_NAME_PARTS: [&str; 10] = [
+    // K3.1's DSA indexer projections: the native runtime does not read them
+    // (it is exact only within the dense-equivalent context), so converting
+    // them would only spend time and disk.
+    ".indexer.",
     "conv1d",
     "norm",
     "A_log",
@@ -162,6 +166,8 @@ pub fn convert_full_quiet(options: &ConvertOptions) -> Result<ConvertReport> {
 #[derive(Debug, Clone)]
 struct Target {
     name: String,
+    /// Pinned inventory of the target checkpoint the source tensor belongs to.
+    inventory_sha256: Digest,
     source: PathBuf,
     source_identity: FileIdentity,
     rows: u64,
@@ -257,7 +263,13 @@ fn select_targets(inventory: &K3Inventory, source_root: &Path) -> Result<Vec<Tar
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(io_error("inspect resident BF16 tensor", &source, error)),
         };
-        targets.push(target_from_metadata(name, record, source, metadata)?);
+        targets.push(target_from_metadata(
+            name,
+            record,
+            source,
+            metadata,
+            inventory.source().inventory_sha256,
+        )?);
     }
     Ok(targets)
 }
@@ -275,6 +287,7 @@ fn target_from_metadata(
     record: &TensorRecord,
     source: PathBuf,
     metadata: sys_fs::Stat,
+    inventory_sha256: Digest,
 ) -> Result<Target> {
     let [rows, columns]: [u64; 2] = record
         .shape
@@ -309,6 +322,7 @@ fn target_from_metadata(
     }
     Ok(Target {
         name: name.to_owned(),
+        inventory_sha256,
         source,
         source_identity: FileIdentity::from_metadata(&metadata),
         rows,
@@ -818,7 +832,7 @@ fn build_receipt(target: &Target, paths: &PairPaths, digests: PairDigests) -> Re
         schema: RECEIPT_SCHEMA.to_owned(),
         version: 1,
         weight_exact: IS_WEIGHT_EXACT,
-        inventory_sha256: hex_digest(PINNED_INVENTORY_SHA256),
+        inventory_sha256: hex_digest(target.inventory_sha256),
         tensor: target.name.clone(),
         rows: target.rows,
         columns: target.columns,
@@ -929,7 +943,7 @@ fn verify_receipt(target: &Target, paths: &PairPaths) -> Result<()> {
     if receipt.schema != RECEIPT_SCHEMA
         || receipt.version != 1
         || receipt.weight_exact != IS_WEIGHT_EXACT
-        || receipt.inventory_sha256 != hex_digest(PINNED_INVENTORY_SHA256)
+        || receipt.inventory_sha256 != hex_digest(target.inventory_sha256)
         || receipt.tensor != target.name
         || receipt.rows != target.rows
         || receipt.columns != target.columns
@@ -1440,6 +1454,7 @@ mod tests {
         let metadata = sys_fs::lstat(&source).unwrap();
         Target {
             name: name.into(),
+            inventory_sha256: crate::k3_source::K3_SOURCE.inventory_sha256,
             source,
             source_identity: FileIdentity::from_metadata(&metadata),
             rows,

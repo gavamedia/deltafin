@@ -13,12 +13,37 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::error::{DeltafinError, Result};
+use crate::k3_source::{TargetModel, TargetSource};
 use crate::quality::K3_ROUTED_EXPERTS;
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const K3_MLA_LAYERS_ONE_BASED: [usize; 24] = [
     4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 93,
 ];
+
+/// Kimi K3.1 Pro's DeepSeek Sparse Attention indexer on the full-attention
+/// layers, as pinned by its `text_config.dsa_config`.
+///
+/// The indexer only selects which earlier positions each query's MLA attends
+/// to: the `index_topk` highest-scoring ones.  While a context holds at most
+/// `index_topk` positions the selection is every position, so dense MLA is the
+/// exact computation; vLLM's reference K3.1 path takes the same dense route
+/// (`_use_dense_mha_prefill`: `seq_len <= topk`).  Deltafin does not implement
+/// the indexer yet, so a DSA target is admitted only within that bound.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DsaSpec {
+    pub index_topk: usize,
+    pub index_head_dim: usize,
+    pub index_num_heads: usize,
+}
+
+impl DsaSpec {
+    /// Longest context (prompt plus generated tokens) for which sparse
+    /// attention selects every position and therefore equals dense MLA.
+    pub fn dense_equivalent_context_tokens(self) -> usize {
+        self.index_topk
+    }
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum LayerKind {
@@ -28,6 +53,10 @@ pub enum LayerKind {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ModelSpec {
+    /// Which pinned checkpoint this config describes.
+    pub target: TargetModel,
+    /// Present exactly for targets whose full-attention layers use DSA.
+    pub dsa: Option<DsaSpec>,
     pub bos_token_id: usize,
     pub eos_token_id: usize,
     pub pad_token_id: usize,
@@ -90,7 +119,15 @@ impl ModelSpec {
             DeltafinError::new(format!("parse model config {}: {error}", path.display()))
         })?;
         let root = object(&value, "root")?;
-        require_string(root, "model_type", "kimi_k3")?;
+        let model_type = field(root, "model_type")?.as_str();
+        let target = model_type
+            .and_then(TargetSource::for_model_type)
+            .ok_or_else(|| {
+                DeltafinError::new(format!(
+                    "target-model contract mismatch: model_type={model_type:?}, expected \"kimi_k3\" or \"kimi_k31\""
+                ))
+            })?
+            .model;
         require_string(root, "dtype", "bfloat16")?;
         require_bool(root, "tie_word_embeddings", false)?;
         let text = object(field(root, "text_config")?, "text_config")?;
@@ -121,6 +158,17 @@ impl ModelSpec {
         let linear = object(field(text, "linear_attn_config")?, "linear_attn_config")?;
         require_bool(linear, "use_full_rank_gate", true)?;
         require_number(linear, "gate_lower_bound", -5.0)?;
+        let dsa = match target {
+            TargetModel::K3 => {
+                if text.contains_key("dsa_config") {
+                    return Err(DeltafinError::new(
+                        "target-model contract mismatch: a kimi_k3 config must not carry dsa_config",
+                    ));
+                }
+                None
+            }
+            TargetModel::K31Pro => Some(dsa_spec(text, linear)?),
+        };
 
         let quantization = object(
             field(text, "quantization_config")?,
@@ -146,6 +194,8 @@ impl ModelSpec {
         require_string(weights, "type", "float")?;
 
         let spec = Self {
+            target,
+            dsa,
             bos_token_id,
             eos_token_id,
             pad_token_id,
@@ -191,7 +241,27 @@ impl ModelSpec {
         self.layers.len() - self.kda_layers()
     }
 
+    /// Longest context this target can be computed exactly in, independent
+    /// of cache storage: the checkpoint's position limit, further bounded by
+    /// the dense-equivalence window of DSA targets.
+    pub fn exact_context_tokens(&self) -> usize {
+        self.dsa.map_or(self.max_position_embeddings, |dsa| {
+            dsa.dense_equivalent_context_tokens()
+                .min(self.max_position_embeddings)
+        })
+    }
+
     pub(crate) fn validate_exact_k3(&self) -> Result<()> {
+        let expected_dsa = match self.target {
+            TargetModel::K3 => None,
+            TargetModel::K31Pro => Some(K31_DSA),
+        };
+        if self.dsa != expected_dsa {
+            return Err(DeltafinError::new(format!(
+                "target-model contract mismatch: dsa={:?}, expected {expected_dsa:?} for {:?}",
+                self.dsa, self.target
+            )));
+        }
         let expected = [
             ("bos_token_id", self.bos_token_id, 163_584),
             ("eos_token_id", self.eos_token_id, 163_586),
@@ -263,6 +333,52 @@ impl ModelSpec {
         }
         Ok(())
     }
+}
+
+/// The audited Kimi K3.1 Pro indexer geometry.
+const K31_DSA: DsaSpec = DsaSpec {
+    index_topk: 2048,
+    index_head_dim: 128,
+    index_num_heads: 32,
+};
+
+/// Parse and pin `text_config.dsa_config`.  Every field, including the ones
+/// vLLM accepts only for schema parity, must hold its audited K3.1 value: an
+/// unknown variant of the indexer must not be mistaken for this one.
+fn dsa_spec(text: &Map<String, Value>, linear: &Map<String, Value>) -> Result<DsaSpec> {
+    const FIELDS: [&str; 8] = [
+        "dsa_layers",
+        "index_topk",
+        "index_head_dim",
+        "index_num_heads",
+        "index_rope_dim",
+        "index_k_norm_type",
+        "index_topk_freq",
+        "index_skip_topk_offset",
+    ];
+    let dsa = object(field(text, "dsa_config")?, "dsa_config")?;
+    if let Some(unknown) = dsa.keys().find(|key| !FIELDS.contains(&key.as_str())) {
+        return Err(DeltafinError::new(format!(
+            "target-model contract mismatch: dsa_config has unaudited field {unknown:?}"
+        )));
+    }
+    // DSA replaces attention on exactly the full-attention layers.
+    if field(dsa, "dsa_layers")? != field(linear, "full_attn_layers")? {
+        return Err(DeltafinError::new(
+            "target-model contract mismatch: dsa_config.dsa_layers differ from full_attn_layers",
+        ));
+    }
+    // NoPE indexer keys, LayerNorm key norm, and an indexer on every DSA
+    // layer (no index sharing).
+    require_usize(dsa, "index_rope_dim", 0)?;
+    require_string(dsa, "index_k_norm_type", "layernorm")?;
+    require_usize(dsa, "index_topk_freq", 1)?;
+    require_usize(dsa, "index_skip_topk_offset", 1)?;
+    Ok(DsaSpec {
+        index_topk: required_usize(dsa, "index_topk")?,
+        index_head_dim: required_usize(dsa, "index_head_dim")?,
+        index_num_heads: required_usize(dsa, "index_num_heads")?,
+    })
 }
 
 fn layer_kinds(linear: &Map<String, Value>, layers: usize) -> Result<Vec<LayerKind>> {
@@ -426,10 +542,14 @@ mod tests {
     #[ignore = "requires an installed k3-meta fixture (deltafin setup); run with --include-ignored on a machine with K3 metadata present"]
     fn rejects_duplicate_or_missing_layer_assignments() {
         let original = fs::read_to_string(repository_config()).unwrap();
-        let changed = original.replace(
-            "\"full_attn_layers\": [\n        4,",
-            "\"full_attn_layers\": [\n        1,",
-        );
+        // A DSA (K3.1) config mirrors full_attn_layers in dsa_layers; change
+        // both so the layer-schedule check, not the mirror check, answers.
+        let changed = original
+            .replace(
+                "\"full_attn_layers\": [\n        4,",
+                "\"full_attn_layers\": [\n        1,",
+            )
+            .replace("\"dsa_layers\": [\n        4,", "\"dsa_layers\": [\n        1,");
         assert_ne!(changed, original);
         let path = temporary_path();
         fs::write(&path, changed).unwrap();
@@ -454,6 +574,10 @@ mod tests {
         *mla.iter_mut()
             .find(|value| value.as_u64() == Some(4))
             .unwrap() = Value::from(3);
+        let permuted = Value::Array(mla.clone());
+        if let Some(dsa) = document["text_config"].get_mut("dsa_config") {
+            dsa["dsa_layers"] = permuted;
+        }
         let path = temporary_path();
         fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
         let error = ModelSpec::load(&path).unwrap_err();
@@ -480,12 +604,94 @@ mod tests {
         assert!(message.contains("expected 163586"));
     }
 
+    fn load_mutated(document: &Value) -> Result<ModelSpec> {
+        let path = temporary_path();
+        fs::write(&path, serde_json::to_vec(document).unwrap()).unwrap();
+        let result = ModelSpec::load(&path);
+        fs::remove_file(path).unwrap();
+        result
+    }
+
+    #[test]
+    #[ignore = "requires an installed k3-meta fixture (deltafin setup); run with --include-ignored on a machine with K3 metadata present"]
+    fn dsa_targets_are_pinned_and_bounded_to_their_dense_window() {
+        let original = fs::read_to_string(repository_config()).unwrap();
+        let installed: Value = serde_json::from_str(&original).unwrap();
+        let spec = ModelSpec::load(&repository_config()).unwrap();
+        // Build a K3.1 document from whichever target is installed.
+        let mut k31 = installed.clone();
+        let mut k3 = installed;
+        let layers = k31["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
+        k31["model_type"] = Value::from("kimi_k31");
+        k31["text_config"]["dsa_config"] = serde_json::json!({
+            "dsa_layers": layers,
+            "index_topk": 2048,
+            "index_head_dim": 128,
+            "index_num_heads": 32,
+            "index_rope_dim": 0,
+            "index_k_norm_type": "layernorm",
+            "index_topk_freq": 1,
+            "index_skip_topk_offset": 1
+        });
+        k3["model_type"] = Value::from("kimi_k3");
+        k3["text_config"].as_object_mut().unwrap().remove("dsa_config");
+
+        let dense = load_mutated(&k3).unwrap();
+        assert_eq!(dense.target, TargetModel::K3);
+        assert_eq!(dense.dsa, None);
+        assert_eq!(dense.exact_context_tokens(), 1_048_576);
+
+        let sparse = load_mutated(&k31).unwrap();
+        assert_eq!(sparse.target, TargetModel::K31Pro);
+        assert_eq!(sparse.dsa, Some(K31_DSA));
+        assert_eq!(sparse.exact_context_tokens(), 2048);
+        assert_eq!(spec.target, if spec.dsa.is_some() { TargetModel::K31Pro } else { TargetModel::K3 });
+
+        let rejects = |mutate: &dyn Fn(&mut Value), needle: &str| {
+            let mut document = k31.clone();
+            mutate(&mut document);
+            let error = load_mutated(&document).unwrap_err().to_string();
+            assert!(error.contains(needle), "{needle:?} not in {error:?}");
+        };
+        rejects(&|d| d["text_config"]["dsa_config"]["index_topk"] = Value::from(1024), "dsa=");
+        rejects(&|d| d["text_config"]["dsa_config"]["index_num_heads"] = Value::from(64), "dsa=");
+        rejects(&|d| d["text_config"]["dsa_config"]["index_rope_dim"] = Value::from(64), "index_rope_dim");
+        rejects(&|d| d["text_config"]["dsa_config"]["index_topk_freq"] = Value::from(2), "index_topk_freq");
+        rejects(
+            &|d| d["text_config"]["dsa_config"]["index_k_norm_type"] = Value::from("rmsnorm"),
+            "index_k_norm_type",
+        );
+        rejects(&|d| d["text_config"]["dsa_config"]["indexer_use_fp8"] = Value::from(true), "unaudited field");
+        rejects(&|d| d["text_config"]["dsa_config"]["dsa_layers"] = Value::from(vec![4, 8]), "dsa_layers differ");
+        rejects(
+            &|d| {
+                d["text_config"].as_object_mut().unwrap().remove("dsa_config");
+            },
+            "missing dsa_config",
+        );
+        rejects(&|d| d["model_type"] = Value::from("kimi_k32"), "model_type");
+        // A K3 config must not smuggle in a sparse-attention block.
+        let mut smuggled = k3.clone();
+        smuggled["text_config"]["dsa_config"] = k31["text_config"]["dsa_config"].clone();
+        assert!(
+            load_mutated(&smuggled)
+                .unwrap_err()
+                .to_string()
+                .contains("must not carry dsa_config")
+        );
+    }
+
     fn temporary_path() -> PathBuf {
         std::env::temp_dir().join(format!(
             "deltafin-model-spec-{}-{}-{}.json",
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            std::thread::current().name().unwrap_or("test")
+            // Test thread names contain `::`, which Windows forbids in a
+            // file name.
+            std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace(':', "_")
         ))
     }
 }

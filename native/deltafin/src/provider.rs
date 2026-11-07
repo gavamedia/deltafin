@@ -85,6 +85,7 @@ const TARGET_SEQUENCE_VERIFY: u32 = 2;
 const TARGET_SEQUENCE_CAPTURE_DSPARK: u32 = 1 << 0;
 const TARGET_SEQUENCE_FULL_COMMIT_ONLY: u32 = 1 << 1;
 const TARGET_SEQUENCE_CAPTURE_EAGLE3: u32 = 1 << 2;
+const TARGET_SEQUENCE_CAPTURE_DSPARK_K31: u32 = 1 << 3;
 const TARGET_SEQUENCE_STATE_ACTIVE: u32 = 1;
 const TARGET_SEQUENCE_STATE_WAITING_FOR_EXPERTS: u32 = 2;
 const TARGET_SEQUENCE_STATE_READY_FOR_TAIL: u32 = 3;
@@ -100,6 +101,8 @@ pub(crate) const ROUTE_TOP_K: usize = 16;
 pub(crate) enum ProposalCapture {
     /// DSpark's five post-layer hidden states, BF16 [T, 5H].
     DSpark,
+    /// The K3.1 DSpark draft's five post-layer states (layers 75..91 by 4).
+    DSparkK31,
     /// EAGLE-3's AttnRes stream after layers 1, 45 and 89, BF16 [T, 3H].
     Eagle3,
 }
@@ -108,13 +111,14 @@ impl ProposalCapture {
     const fn flag(self) -> u32 {
         match self {
             Self::DSpark => TARGET_SEQUENCE_CAPTURE_DSPARK,
+            Self::DSparkK31 => TARGET_SEQUENCE_CAPTURE_DSPARK_K31,
             Self::Eagle3 => TARGET_SEQUENCE_CAPTURE_EAGLE3,
         }
     }
 
     pub(crate) const fn columns(self) -> usize {
         match self {
-            Self::DSpark => 5 * 7_168,
+            Self::DSpark | Self::DSparkK31 => 5 * 7_168,
             Self::Eagle3 => 3 * 7_168,
         }
     }
@@ -422,6 +426,26 @@ struct CudaCacheConfigureRequestV1 {
     flags: u32,
     reserved0: u32,
     reserved: [u64; 2],
+}
+
+#[repr(C)]
+struct CudaLinkProbeReportV1 {
+    struct_size: u32,
+    abi_version: u32,
+    burst_bytes: u64,
+    pinned_bytes_per_second: f64,
+    pageable_bytes_per_second: f64,
+    bursts: u32,
+    reserved0: u32,
+    reserved: [u64; 2],
+}
+
+/// Startup measurement of the CUDA host->device link, in bytes per second.
+/// `None` is a source the probe could not measure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CudaLinkProbe {
+    pub(crate) pinned_bytes_per_second: Option<f64>,
+    pub(crate) pageable_bytes_per_second: Option<f64>,
 }
 
 #[repr(C)]
@@ -1593,7 +1617,9 @@ struct TargetSequenceFinishPlannedExpertsRequestV1 {
     missing_experts: [u16; TARGET_SEQUENCE_MAX_EXPERTS],
     expert_major_bytes: *const u8,
     expert_major_length: u64,
-    reserved: [u64; 4],
+    expert_span_pointers: *const *const u8,
+    expert_span_pointer_count: u64,
+    reserved: [u64; 2],
 }
 
 #[repr(C)]
@@ -1950,6 +1976,12 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn deltafin_provider_release_resident_spine_tail_v1(
+        request: *const ResourceRequestV1,
+        released_bytes: *mut u64,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
     fn deltafin_provider_target_pilot_enable_v1(
         request: *const ResourceRequestV1,
         report: *mut TargetPilotEnableReportV1,
@@ -1975,6 +2007,27 @@ unsafe extern "C" {
     fn deltafin_provider_metal_expert_cache_stats_v1(
         request: *const ResourceRequestV1,
         report: *mut MetalExpertCacheStatsReportV1,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn deltafin_provider_alloc_pinned_v1(
+        session: u64,
+        bytes: u64,
+        alignment: u64,
+        kind: u64,
+        out_pointer: *mut *mut u8,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn deltafin_provider_free_pinned_v1(
+        session: u64,
+        pointer: *mut u8,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn deltafin_provider_cuda_link_probe_v1(
+        session: u64,
+        report: *mut CudaLinkProbeReportV1,
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
@@ -2044,6 +2097,11 @@ unsafe extern "C" {
     fn deltafin_provider_bind_spine_layer_v2(
         request: *const BindSpineLayerRequestV2,
         report: *mut BindSpineLayerReportV2,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn deltafin_provider_stage_spine_layer_v1(
+        request: *const BindSpineLayerRequestV1,
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
@@ -3076,6 +3134,68 @@ pub(crate) struct SessionInner {
 }
 
 impl SessionInner {
+    /// Upload a transient, fully quantized spine layer ahead of its bind, on a
+    /// CUDA side stream, so the copy overlaps the previous layer's compute.
+    /// The bind of the same layer and generation then publishes it; the
+    /// buffers may be released once this returns. Safe to call from a thread
+    /// other than the one running the layer.
+    pub(crate) fn stage_spine_layer(
+        &self,
+        layer_index: u32,
+        generation: u64,
+        descriptors: &[SpineTensorDescriptorV1],
+        buffers: &LayerBuffers,
+    ) -> Result<()> {
+        if !matches!(self.device, Device::Cuda(_)) {
+            return Err(DeltafinError::new(
+                "spine staging requires a CUDA provider session",
+            ));
+        }
+        if descriptors.is_empty() || descriptors.len() > 64 {
+            return Err(DeltafinError::new(
+                "native spine staging needs 1..64 descriptors",
+            ));
+        }
+        let component = |kind: BufferKind, bytes: &[u8]| {
+            if bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                buffers.pointer(kind)
+            }
+        };
+        let quantized = buffers.quantized();
+        let scales = buffers.scales();
+        let other = buffers.other();
+        let request = BindSpineLayerRequestV1 {
+            struct_size: size_of::<BindSpineLayerRequestV1>() as u32,
+            abi_version: ABI_VERSION,
+            session: self.handle,
+            layer_index,
+            flags: 0,
+            generation,
+            descriptors: descriptors.as_ptr(),
+            descriptor_count: descriptors.len() as u64,
+            quantized: component(BufferKind::Quantized, quantized),
+            quantized_length: quantized.len() as u64,
+            scales: component(BufferKind::Scales, scales),
+            scales_length: scales.len() as u64,
+            other: component(BufferKind::Other, other),
+            other_length: other.len() as u64,
+            reserved: [0; 4],
+        };
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: descriptors and the three LayerBuffers allocations stay live
+        // through this call, which returns only after the provider's copy of
+        // them has completed; nothing retains the caller's memory after it.
+        let status = unsafe {
+            deltafin_provider_stage_spine_layer_v1(&request, error.as_mut_ptr(), error.len())
+        };
+        if status != 0 {
+            return Err(ffi_error("native provider stage spine layer", &error));
+        }
+        Ok(())
+    }
+
     pub(crate) fn flush_metal_expert_cache(&self) -> Result<()> {
         if self.device != Device::Mps {
             return Err(DeltafinError::new(
@@ -3088,6 +3208,74 @@ impl SessionInner {
             0,
             "native Metal expert-cache flush",
         )
+    }
+
+    /// Allocate page-locked (pinned) host memory for the CUDA storage arena.
+    /// The reader fills it straight from disk and every H2D copy becomes a
+    /// direct DMA instead of a staged pageable transfer. Off CUDA this is
+    /// refused; callers keep the pageable arena.
+    pub(crate) fn allocate_pinned(
+        &self,
+        bytes: usize,
+        alignment: usize,
+        kind: u64,
+    ) -> Result<*mut u8> {
+        if !matches!(self.device, Device::Cuda(_)) {
+            return Err(DeltafinError::new(
+                "pinned arena allocation requires a CUDA provider session",
+            ));
+        }
+        let bytes = u64::try_from(bytes)
+            .map_err(|_| DeltafinError::new("pinned arena size exceeds u64"))?;
+        let alignment = u64::try_from(alignment)
+            .map_err(|_| DeltafinError::new("pinned arena alignment exceeds u64"))?;
+        let mut pointer: *mut u8 = ptr::null_mut();
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: the session handle is retained by `self` and the out-pointer
+        // and error buffer stay writable for this synchronous ABI call.
+        let status = unsafe {
+            deltafin_provider_alloc_pinned_v1(
+                self.handle,
+                bytes,
+                alignment,
+                kind,
+                &mut pointer,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(ffi_error("native pinned arena allocation", &error));
+        }
+        if pointer.is_null() {
+            return Err(DeltafinError::new(
+                "native pinned arena allocation returned a null pointer",
+            ));
+        }
+        Ok(pointer)
+    }
+
+    /// Release memory returned by `allocate_pinned`. Best-effort: the caller
+    /// runs from a drop path where a failure can only leak a bounded arena.
+    pub(crate) fn release_pinned(&self, pointer: *mut u8) -> Result<()> {
+        if pointer.is_null() {
+            return Ok(());
+        }
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: `pointer` came from `allocate_pinned` on this session and is
+        // released exactly once; the error buffer stays writable.
+        let status = unsafe {
+            deltafin_provider_free_pinned_v1(
+                self.handle,
+                pointer,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(ffi_error("native pinned arena release", &error));
+        }
+        Ok(())
     }
 
     pub(crate) fn metal_expert_cache_stats(&self) -> Result<MetalExpertCacheStats> {
@@ -3425,6 +3613,68 @@ impl NativeProviderSession {
 
     pub fn device(&self) -> Device {
         self.inner.device
+    }
+
+    /// Measure the CUDA host->device link from page-locked and from pageable
+    /// memory (well under a second). Off CUDA this is refused.
+    pub(crate) fn cuda_link_probe(&self) -> Result<CudaLinkProbe> {
+        if !matches!(self.inner.device, Device::Cuda(_)) {
+            return Err(DeltafinError::new(
+                "the CUDA link probe requires a CUDA provider session",
+            ));
+        }
+        let mut report = CudaLinkProbeReportV1 {
+            struct_size: size_of::<CudaLinkProbeReportV1>() as u32,
+            abi_version: ABI_VERSION,
+            burst_bytes: 0,
+            pinned_bytes_per_second: 0.0,
+            pageable_bytes_per_second: 0.0,
+            bursts: 0,
+            reserved0: 0,
+            reserved: [0; 2],
+        };
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: the session handle is retained by `self`; report and error
+        // stay writable for their declared sizes during this synchronous call.
+        let status = unsafe {
+            deltafin_provider_cuda_link_probe_v1(
+                self.inner.handle,
+                &mut report,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(ffi_error("native CUDA link probe", &error));
+        }
+        let measured = |rate: f64| (rate.is_finite() && rate > 0.0).then_some(rate);
+        Ok(CudaLinkProbe {
+            pinned_bytes_per_second: measured(report.pinned_bytes_per_second),
+            pageable_bytes_per_second: measured(report.pageable_bytes_per_second),
+        })
+    }
+
+    /// Release the resident spine prefix down to `keep` layers and return the
+    /// bytes it held. The released layers stream through the transient slot
+    /// afterwards; the caller's pipeline must forget them too.
+    pub fn release_resident_spine_tail(&self, keep: u32) -> Result<u64> {
+        let request = ResourceRequestV1::new(self.inner.handle, u64::from(keep));
+        let mut released = 0_u64;
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: request is borrowed only for this call; released/error are
+        // writable for their declared sizes, and the ABI retains no address.
+        let status = unsafe {
+            deltafin_provider_release_resident_spine_tail_v1(
+                &request,
+                &mut released,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(ffi_error("native provider resident spine release", &error));
+        }
+        Ok(released)
     }
 
     /// Query live provider memory. `trim_unused` is an exceptional pressure
@@ -5873,6 +6123,12 @@ fn validate_target_sequence_expert_plan_report(
     })
 }
 
+/// Where a planned tile's miss bytes live for the finish call.
+enum PlannedMissStorage<'a> {
+    Contiguous(&'a [u8]),
+    Spans(&'a [&'a [u8]]),
+}
+
 fn borrowed_bytes_pointer(bytes: &[u8]) -> *const u8 {
     if bytes.is_empty() {
         ptr::null()
@@ -6340,6 +6596,34 @@ impl TargetSequence {
         plan: TargetSequenceExpertPlan,
         missing_expert_major_bytes: &[u8],
     ) -> Result<()> {
+        self.finish_planned_expert_storage(
+            mailbox,
+            plan,
+            PlannedMissStorage::Contiguous(missing_expert_major_bytes),
+        )
+    }
+
+    /// The same transaction with one borrowed span per miss, in the plan's
+    /// canonical miss order, so host-tier spans upload without a gather copy.
+    pub fn finish_planned_expert_tile_spans(
+        &mut self,
+        mailbox: &TargetSequenceMailbox,
+        plan: TargetSequenceExpertPlan,
+        missing_expert_spans: &[&[u8]],
+    ) -> Result<()> {
+        self.finish_planned_expert_storage(
+            mailbox,
+            plan,
+            PlannedMissStorage::Spans(missing_expert_spans),
+        )
+    }
+
+    fn finish_planned_expert_storage(
+        &mut self,
+        mailbox: &TargetSequenceMailbox,
+        plan: TargetSequenceExpertPlan,
+        storage: PlannedMissStorage<'_>,
+    ) -> Result<()> {
         let Some(waiting) = self.waiting else {
             return Err(DeltafinError::new(
                 "target sequence is not waiting for planned expert bytes",
@@ -6379,15 +6663,33 @@ impl TargetSequence {
                 "target expert plan is stale or belongs to another sequence/row union",
             ));
         }
-        let expected_bytes = K3_EXPERT_SOURCE_BYTES
-            .checked_mul(plan.missing_experts.len())
-            .ok_or_else(|| DeltafinError::new("planned expert miss bytes overflowed usize"))?;
-        if missing_expert_major_bytes.len() != expected_bytes {
-            return Err(DeltafinError::new(format!(
-                "planned expert miss slab has {} bytes, expected {expected_bytes}",
-                missing_expert_major_bytes.len()
-            )));
-        }
+        let (missing_expert_major_bytes, span_pointers): (&[u8], Vec<*const u8>) = match storage {
+            PlannedMissStorage::Contiguous(bytes) => {
+                let expected_bytes = K3_EXPERT_SOURCE_BYTES
+                    .checked_mul(plan.missing_experts.len())
+                    .ok_or_else(|| {
+                        DeltafinError::new("planned expert miss bytes overflowed usize")
+                    })?;
+                if bytes.len() != expected_bytes {
+                    return Err(DeltafinError::new(format!(
+                        "planned expert miss slab has {} bytes, expected {expected_bytes}",
+                        bytes.len()
+                    )));
+                }
+                (bytes, Vec::new())
+            }
+            PlannedMissStorage::Spans(spans) => {
+                if spans.len() != plan.missing_experts.len()
+                    || spans.iter().any(|span| span.len() != K3_EXPERT_SOURCE_BYTES)
+                {
+                    return Err(DeltafinError::new(format!(
+                        "planned expert misses need {} spans of {K3_EXPERT_SOURCE_BYTES} bytes",
+                        plan.missing_experts.len()
+                    )));
+                }
+                (&[], spans.iter().map(|span| span.as_ptr()).collect())
+            }
+        };
         let mut missing_experts = [0_u16; TARGET_SEQUENCE_MAX_EXPERTS];
         missing_experts[..plan.missing_experts.len()].copy_from_slice(&plan.missing_experts);
         let request = TargetSequenceFinishPlannedExpertsRequestV1 {
@@ -6405,12 +6707,19 @@ impl TargetSequence {
             missing_experts,
             expert_major_bytes: borrowed_bytes_pointer(missing_expert_major_bytes),
             expert_major_length: missing_expert_major_bytes.len() as u64,
-            reserved: [0; 4],
+            expert_span_pointers: if span_pointers.is_empty() {
+                ptr::null()
+            } else {
+                span_pointers.as_ptr()
+            },
+            expert_span_pointer_count: span_pointers.len() as u64,
+            reserved: [0; 2],
         };
         let mut report = TargetSequenceFinishExpertsReportV1::request();
         let mut error = [0 as c_char; ERROR_CAPACITY];
-        // SAFETY: the exact miss slab is borrowed only for this synchronous
-        // call. An empty all-hit slab is represented by canonical null/zero.
+        // SAFETY: the exact miss slab, or every span and the pointer array,
+        // is borrowed only for this synchronous call. An empty all-hit set is
+        // represented by canonical null/zero in both forms.
         let status = unsafe {
             deltafin_provider_target_sequence_finish_planned_experts_v1(
                 &request,
@@ -8598,11 +8907,14 @@ mod tests {
         assert_eq!(TARGET_SEQUENCE_CAPTURE_EAGLE3, 4);
         assert_eq!(ProposalCapture::DSpark.flag(), TARGET_SEQUENCE_CAPTURE_DSPARK);
         assert_eq!(ProposalCapture::Eagle3.flag(), TARGET_SEQUENCE_CAPTURE_EAGLE3);
+        assert_eq!(ProposalCapture::DSparkK31.flag(), 1 << 3);
+        assert_eq!(ProposalCapture::DSparkK31.columns(), 35_840);
         assert_eq!(ProposalCapture::Eagle3.columns(), 21_504);
         assert_eq!(
             TARGET_SEQUENCE_CAPTURE_DSPARK | TARGET_SEQUENCE_FULL_COMMIT_ONLY,
             3
         );
+        assert_eq!(size_of::<CudaLinkProbeReportV1>(), 56);
         assert_eq!(size_of::<MemoryRequestV1>(), 64);
         assert_eq!(size_of::<MemoryReportV1>(), 104);
         assert_eq!(std::mem::offset_of!(MemoryReportV1, active_bytes), 32);
@@ -9058,6 +9370,7 @@ mod tests {
         for capture in [
             None,
             Some(ProposalCapture::DSpark),
+            Some(ProposalCapture::DSparkK31),
             Some(ProposalCapture::Eagle3),
         ] {
             let error = session
@@ -9148,7 +9461,9 @@ mod tests {
                 .unwrap(),
             Device::Cpu
         );
-        if !cfg!(target_os = "linux") {
+        // CUDA kernels are built only for Linux and Windows; macOS never
+        // links them.
+        if cfg!(target_os = "macos") {
             assert!(!inventory.cuda_moe_compiled);
             assert!(!inventory.cuda_exact_bf16_compiled);
         }

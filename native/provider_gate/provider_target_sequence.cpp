@@ -176,13 +176,18 @@ class TargetSequenceTape::Impl {
  public:
   Impl(const TargetPositionBindings& bindings, at::Tensor input_hidden_rows,
        const TargetSequenceMode mode, const bool capture_dspark_rows,
-       const bool full_commit_only, const bool capture_eagle3_rows)
+       const bool full_commit_only, const bool capture_eagle3_rows,
+       const bool capture_dspark_k31_rows)
       : mode_(mode),
         exact_k3_(bindings.contract == TargetTapeContract::ExactK3),
-        capture_dspark_rows_(capture_dspark_rows || capture_eagle3_rows),
+        capture_dspark_rows_(capture_dspark_rows || capture_eagle3_rows ||
+                             capture_dspark_k31_rows),
         capture_layers_(capture_eagle3_rows
                             ? std::span<const std::uint32_t>(
                                   kEagle3TargetCaptureLayers)
+                        : capture_dspark_k31_rows
+                            ? std::span<const std::uint32_t>(
+                                  kDSparkK31TargetCaptureLayers)
                             : std::span<const std::uint32_t>(
                                   kDSparkTargetCaptureLayers)),
         full_commit_only_(full_commit_only),
@@ -1656,11 +1661,16 @@ class TargetSequenceTape::Impl {
 TargetSequenceTape::TargetSequenceTape(
     const TargetPositionBindings& bindings, at::Tensor input_hidden_rows,
     const TargetSequenceMode mode, const bool capture_dspark_rows,
-    const bool full_commit_only, const bool capture_eagle3_rows)
+    const bool full_commit_only, const bool capture_eagle3_rows,
+    const bool capture_dspark_k31_rows)
     : impl_(std::make_unique<Impl>(bindings, std::move(input_hidden_rows),
                                    mode, capture_dspark_rows,
-                                   full_commit_only, capture_eagle3_rows)) {
-  if (capture_dspark_rows && capture_eagle3_rows) {
+                                   full_commit_only, capture_eagle3_rows,
+                                   capture_dspark_k31_rows)) {
+  if (static_cast<int>(capture_dspark_rows) +
+          static_cast<int>(capture_eagle3_rows) +
+          static_cast<int>(capture_dspark_k31_rows) >
+      1) {
     throw std::invalid_argument(
         "a target sequence captures rows for one proposal model at most");
   }

@@ -8,19 +8,26 @@ use crate::program::K3_LAYER_COUNT;
 use crate::quality::{QualityPolicy, ResidentWeightAuthority};
 use crate::router_trace::RouterTraceMode;
 
-pub const MAX_SPINE_READ_THREADS: usize = 16;
+/// Readers share the spine queues and the fixed arena slots, so more of
+/// them cost threads, not memory.
+pub const MAX_SPINE_READ_THREADS: usize = 32;
 pub const MAX_EXPERT_READ_THREADS: usize = 16;
 
 pub fn parse_spine_read_threads(raw: &str) -> Result<usize> {
     let workers = raw
         .parse::<usize>()
-        .map_err(|_| DeltafinError::new("spine read threads must be an integer in 1..=16"))?;
+        .map_err(|_| DeltafinError::new("spine read threads must be an integer in 1..=32"))?;
     if !(1..=MAX_SPINE_READ_THREADS).contains(&workers) {
         return Err(DeltafinError::new(
-            "spine read threads must be an integer in 1..=16",
+            "spine read threads must be an integer in 1..=32",
         ));
     }
     Ok(workers)
+}
+
+/// `auto` asks for the automatic value, as if the variable were unset.
+fn is_auto(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("auto")
 }
 
 pub fn parse_expert_read_threads(raw: &str) -> Result<usize> {
@@ -434,7 +441,9 @@ impl RuntimeConfig {
             .spine_read_threads
             .map(Ok)
             .or_else(|| {
-                environment("K3_SPINE_READ_THREADS").map(|raw| parse_spine_read_threads(&raw))
+                environment("K3_SPINE_READ_THREADS")
+                    .filter(|raw| !is_auto(raw))
+                    .map(|raw| parse_spine_read_threads(&raw))
             })
             .transpose()?;
         let spine_fd_cache = environment("K3_SPINE_FDCACHE")
@@ -461,6 +470,7 @@ impl RuntimeConfig {
             .map(parse_provider_resident_layers)
             .transpose()?;
         let expert_read_threads = environment("K3_EXPERT_READ_THREADS")
+            .filter(|raw| !is_auto(raw))
             .as_deref()
             .map(parse_expert_read_threads)
             .transpose()?;
@@ -942,7 +952,7 @@ mod tests {
         .unwrap();
         assert_eq!(from_cli.spine_read_threads, Some(3));
 
-        for invalid in ["0", "17", "many"] {
+        for invalid in ["0", "33", "many"] {
             assert!(
                 RuntimeConfig::resolve(arguments(), |name| {
                     (name == "K3_SPINE_READ_THREADS").then(|| invalid.into())
@@ -1030,6 +1040,16 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn auto_reader_counts_mean_unset() {
+        let config = RuntimeConfig::resolve(arguments(), |name| {
+            matches!(name, "K3_SPINE_READ_THREADS" | "K3_EXPERT_READ_THREADS").then(|| " AUTO ".into())
+        })
+        .unwrap();
+        assert_eq!(config.spine_read_threads, None);
+        assert_eq!(config.expert_read_threads, None);
     }
 
     #[test]

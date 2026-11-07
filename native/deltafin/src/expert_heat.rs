@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use crate::experts::{K3_MOE_LAYER_FIRST, K3_MOE_LAYER_LAST};
 use crate::provider::ROUTE_TOP_K;
 use crate::routing::{K3_EXPERTS, ROUTED_EXPERTS};
-use crate::storage::BUFFER_ALIGNMENT;
+use crate::storage::{BUFFER_ALIGNMENT, UnifiedBufferHooks};
 use crate::trusted_download::{fsync_directory, secure_create_new};
 use crate::sys::fs::{self as sys_fs, Open};
 
@@ -425,20 +425,44 @@ impl Drop for HeatFileLock {
 pub(crate) struct PageAlignedSpan {
     ptr: NonNull<u8>,
     layout: Layout,
+    /// Set when the span came from provider hooks (page-locked host memory
+    /// on CUDA, so its upload is a direct DMA); `None` means the Rust heap.
+    release: Option<UnifiedBufferHooks>,
 }
 
 impl PageAlignedSpan {
     pub(crate) fn copy_from(bytes: &[u8]) -> Option<Arc<Self>> {
+        Self::copy_from_with(bytes, None)
+    }
+
+    /// Like `copy_from`, but tries the hooks' allocator first and falls back
+    /// to the Rust heap when it refuses (a page-lock limit, say).
+    pub(crate) fn copy_from_with(
+        bytes: &[u8],
+        hooks: Option<&UnifiedBufferHooks>,
+    ) -> Option<Arc<Self>> {
         let layout = Layout::from_size_align(bytes.len(), BUFFER_ALIGNMENT).ok()?;
         if layout.size() == 0 {
             return None;
         }
-        // SAFETY: the layout has a non-zero size.
-        let ptr = NonNull::new(unsafe { std::alloc::alloc(layout) })?;
+        let hooked = hooks.and_then(|hooks| {
+            (hooks.allocate)(layout.size(), layout.align())
+                .ok()
+                .map(|ptr| (ptr, hooks.clone()))
+        });
+        let (ptr, release) = match hooked {
+            Some((ptr, hooks)) => (ptr, Some(hooks)),
+            // SAFETY: the layout has a non-zero size.
+            None => (NonNull::new(unsafe { std::alloc::alloc(layout) })?, None),
+        };
         // SAFETY: the fresh allocation is `bytes.len()` writable bytes and
         // cannot overlap the borrowed source.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), bytes.len()) };
-        Some(Arc::new(Self { ptr, layout }))
+        Some(Arc::new(Self { ptr, layout, release }))
+    }
+
+    pub(crate) fn is_hooked(&self) -> bool {
+        self.release.is_some()
     }
 }
 
@@ -454,8 +478,13 @@ impl std::ops::Deref for PageAlignedSpan {
 
 impl Drop for PageAlignedSpan {
     fn drop(&mut self) {
-        // SAFETY: `ptr` was allocated with exactly this layout and is owned.
-        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+        match &self.release {
+            Some(hooks) => {
+                let _ = (hooks.release)(self.ptr);
+            }
+            // SAFETY: `ptr` was allocated with exactly this layout and is owned.
+            None => unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) },
+        }
     }
 }
 
@@ -525,6 +554,11 @@ pub(crate) struct ExpertPinTier {
     resident: RwLock<HashMap<(u32, u16), Arc<PageAlignedSpan>>>,
     resident_count: AtomicU64,
     hits: AtomicU64,
+    /// Heat rank of every candidate slot (0 = hottest), `u32::MAX` elsewhere.
+    ranks: Box<[u32]>,
+    span_hooks: Option<UnifiedBufferHooks>,
+    hooked_limit: u64,
+    hooked_count: AtomicU64,
 }
 
 impl ExpertPinTier {
@@ -546,6 +580,10 @@ impl ExpertPinTier {
             return None;
         }
         let mut candidates = vec![[0_u64; HEAT_BITSET_WORDS]; MOE_LAYERS].into_boxed_slice();
+        let mut ranks = vec![u32::MAX; HEAT_SLOTS].into_boxed_slice();
+        for (rank, &(_, slot)) in ranked.iter().enumerate() {
+            ranks[slot as usize] = rank as u32;
+        }
         for &(_, slot) in &ranked {
             let layer = slot as usize / K3_EXPERTS;
             let expert = slot as usize % K3_EXPERTS;
@@ -558,6 +596,10 @@ impl ExpertPinTier {
             resident: RwLock::new(HashMap::with_capacity(ranked.len())),
             resident_count: AtomicU64::new(0),
             hits: AtomicU64::new(0),
+            ranks,
+            span_hooks: None,
+            hooked_limit: 0,
+            hooked_count: AtomicU64::new(0),
         })
     }
 
@@ -610,19 +652,53 @@ impl ExpertPinTier {
                 }
             }
             let start = index * self.span_bytes;
+            // The hook budget goes to the hottest ranks, whatever order their
+            // first reads arrive in: they take the most hits per byte locked.
+            let slot = (layer - K3_MOE_LAYER_FIRST) as usize * K3_EXPERTS + expert as usize;
+            let hooks = self
+                .span_hooks
+                .as_ref()
+                .filter(|_| u64::from(self.ranks[slot]) < self.hooked_limit);
             let Some(span) =
-                PageAlignedSpan::copy_from(&expert_major_bytes[start..start + self.span_bytes])
+                PageAlignedSpan::copy_from_with(
+                    &expert_major_bytes[start..start + self.span_bytes],
+                    hooks,
+                )
             else {
                 continue;
             };
+            let hooked = span.is_hooked();
             if let Ok(mut resident) = self.resident.write() {
                 if resident.len() < self.candidate_count
                     && resident.insert((layer, expert), span).is_none()
                 {
                     self.resident_count.fetch_add(1, Ordering::Relaxed);
+                    if hooked {
+                        self.hooked_count.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
+    }
+
+    /// Allocate the hottest `limit_bytes` of candidate spans through these
+    /// hooks (page-locked host memory on CUDA); the rest, and any span the
+    /// hooks refuse, stays on the heap. Windows caps how much host memory the GPU
+    /// may lock, and past that cap device allocations fail, so the limit is
+    /// a hard ceiling rather than a hint.
+    pub(crate) fn with_span_hooks(
+        mut self,
+        hooks: Option<UnifiedBufferHooks>,
+        limit_bytes: u64,
+    ) -> Self {
+        self.span_hooks = hooks;
+        self.hooked_limit = limit_bytes / self.span_bytes.max(1) as u64;
+        self
+    }
+
+    /// Residents whose span came from the hooks rather than the heap.
+    pub(crate) fn hooked_experts(&self) -> u64 {
+        self.hooked_count.load(Ordering::Relaxed)
     }
 
     /// The exact ceiling this tier can occupy; charged as a fixed host cost.
@@ -914,6 +990,52 @@ mod tests {
         assert!(tier.is_candidate(1, 7));
         assert!(tier.is_candidate(2, 11));
         assert!(!tier.is_candidate(92, 895));
+    }
+
+    #[test]
+    fn hooked_spans_go_to_the_hottest_ranks_and_release_through_the_hooks() {
+        use std::sync::atomic::AtomicUsize;
+        let span = 4_096_usize;
+        let snapshot = snapshot_with(&[(4, 2, 300.0), (4, 9, 280.0), (6, 1, 260.0)], 512.0);
+        let allocated = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicUsize::new(0));
+        let hooks = {
+            let allocated = Arc::clone(&allocated);
+            let released = Arc::clone(&released);
+            UnifiedBufferHooks {
+                allocate: Arc::new(move |bytes, alignment| {
+                    allocated.fetch_add(1, Ordering::Relaxed);
+                    let layout = Layout::from_size_align(bytes, alignment).unwrap();
+                    // SAFETY: the test layout has a non-zero size.
+                    Ok(NonNull::new(unsafe { std::alloc::alloc(layout) }).unwrap())
+                }),
+                release: Arc::new(move |pointer| {
+                    released.fetch_add(1, Ordering::Relaxed);
+                    let layout = Layout::from_size_align(4_096, BUFFER_ALIGNMENT).unwrap();
+                    // SAFETY: allocated above with this exact layout.
+                    unsafe { std::alloc::dealloc(pointer.as_ptr(), layout) };
+                    Ok(())
+                }),
+            }
+        };
+        let tier = ExpertPinTier::plan(&snapshot, span, 3 * span as u64)
+            .unwrap()
+            .with_span_hooks(Some(hooks), span as u64);
+
+        // The colder experts arrive first; the hook budget still waits for
+        // the hottest rank instead of going to whoever is read first.
+        let slab = vec![7_u8; 2 * span];
+        tier.maybe_promote(4, &[9], &slab[..span]);
+        tier.maybe_promote(6, &[1], &slab[..span]);
+        assert_eq!((tier.resident_experts(), tier.hooked_experts()), (2, 0));
+        tier.maybe_promote(4, &[2], &slab[..span]);
+        assert_eq!((tier.resident_experts(), tier.hooked_experts()), (3, 1));
+        assert!(tier.lookup(4, 2).unwrap().is_hooked());
+        assert!(!tier.lookup(4, 9).unwrap().is_hooked());
+        assert_eq!(&tier.lookup(4, 2).unwrap()[..], &slab[..span]);
+        assert_eq!(allocated.load(Ordering::Relaxed), 1);
+        drop(tier);
+        assert_eq!(released.load(Ordering::Relaxed), 1);
     }
 
     #[test]

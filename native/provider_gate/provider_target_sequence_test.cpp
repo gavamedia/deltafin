@@ -1561,6 +1561,8 @@ void test_full_commit_only_begin_abi_gate() {
                 (1u << 0));
   static_assert(DELTAFIN_PROVIDER_TARGET_SEQUENCE_FULL_COMMIT_ONLY_V1 ==
                 (1u << 1));
+  static_assert(DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_DSPARK_K31_V1 ==
+                (1u << 3));
   std::vector<std::uint16_t> row(7168, 0);
   DeltafinProviderTargetSequenceBeginBf16RequestV1 request{};
   request.struct_size = sizeof(request);
@@ -1589,7 +1591,7 @@ void test_full_commit_only_begin_abi_gate() {
       DELTAFIN_PROVIDER_TARGET_SEQUENCE_PREFILL_V1,
       DELTAFIN_PROVIDER_TARGET_SEQUENCE_FULL_COMMIT_ONLY_V1,
       "full-commit-only requires verify mode");
-  require_rejected(DELTAFIN_PROVIDER_TARGET_SEQUENCE_VERIFY_V1, 1u << 3,
+  require_rejected(DELTAFIN_PROVIDER_TARGET_SEQUENCE_VERIFY_V1, 1u << 4,
                    "invalid rows/flags/reserved fields");
   require_rejected(99, 0, "mode is unknown");
 }
@@ -1747,6 +1749,68 @@ void test_dspark_target_capture_contract(const Model& model,
   }
   disabled.cancel();
   require_unpublished_equal(disabled_caches, disabled_pristine);
+}
+
+void test_dspark_k31_target_capture_contract(const Model& model,
+                                             const Experts& experts) {
+  constexpr std::array<std::uint32_t, 5> expected_layers{75, 79, 83, 87, 91};
+  static_assert(kDSparkK31TargetCaptureLayers == expected_layers);
+  constexpr std::array<std::uint32_t, 2> candidates{7, 13};
+
+  Caches k3_caches(model.mla_shape);
+  TargetSequenceTape k3(k3_caches.target_bindings(model),
+                        model.hidden_rows(candidates),
+                        TargetSequenceMode::Verify, true);
+  static_cast<void>(run_sequence(k3, model, experts));
+  const at::Tensor k3_capture = k3.dspark_target_rows();
+
+  Caches k31_caches(model.mla_shape);
+  Caches k31_pristine(model.mla_shape);
+  TargetSequenceTape k31(k31_caches.target_bindings(model),
+                         model.hidden_rows(candidates),
+                         TargetSequenceMode::Verify, false, false, false,
+                         true);
+  static_cast<void>(run_sequence(k31, model, experts));
+  const at::Tensor k31_capture = k31.dspark_target_rows();
+  require_dspark_capture_shape(k31_capture, candidates.size());
+  // Same inputs, different boundaries: the captured rows must differ.
+  if (at::equal(k3_capture, k31_capture)) {
+    throw std::runtime_error(
+        "K3.1 DSpark capture read the K3 capture boundaries");
+  }
+  // The K3.1 boundaries must agree with a tape that captures the same rows
+  // one input at a time. The deep boundaries (83..91) accumulate BF16
+  // rounding differences between the wide and one-row arithmetic, so this
+  // comparison uses the same tolerance as the other batched-vs-canonical
+  // checks rather than bit equality.
+  Caches sequential_caches(model.mla_shape);
+  std::vector<at::Tensor> sequential_rows;
+  for (const std::uint32_t token : candidates) {
+    const std::array<std::uint32_t, 1> one{token};
+    TargetSequenceTape row(sequential_caches.target_bindings(model),
+                           model.hidden_rows(one),
+                           TargetSequenceMode::Prefill, false, false, false,
+                           true);
+    static_cast<void>(run_sequence(row, model, experts));
+    sequential_rows.push_back(row.dspark_target_rows());
+    row.commit_all();
+  }
+  require_tensor_close(k31_capture.to(at::kFloat),
+                       at::cat(sequential_rows, 0).to(at::kFloat).contiguous(),
+                       "wide K3.1 DSpark post-layer captures");
+  k3.cancel();
+  k31.cancel();
+  require_unpublished_equal(k31_caches, k31_pristine);
+
+  Caches both_caches(model.mla_shape);
+  require_throws(
+      [&] {
+        TargetSequenceTape both(both_caches.target_bindings(model),
+                                model.hidden_rows(candidates),
+                                TargetSequenceMode::Verify, true, false,
+                                false, true);
+      },
+      "two DSpark capture sets in one target sequence");
 }
 
 void test_invalid_and_double_commit_operations(const Model& model,
@@ -1953,6 +2017,7 @@ int main() {
     test_full_commit_only_begin_abi_gate();
     test_verify_tail_cancel_is_unpublished(model, experts);
     test_dspark_target_capture_contract(model, experts);
+    test_dspark_k31_target_capture_contract(model, experts);
     test_invalid_and_double_commit_operations(model, experts);
     test_rollback_and_fail_closed_order(model, experts);
     test_atomic_stale_preflight(model, experts);

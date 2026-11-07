@@ -501,6 +501,27 @@ where
         .collect()
 }
 
+/// One `deltafin run --events-jsonl` stream reduced to what a calibration
+/// compares: steady decode speed, the exact completion, and the runner's
+/// runtime report. `errors` is empty only for a complete, well-formed run.
+pub(crate) struct EventMeasurement {
+    pub(crate) steady_s_per_token: Option<f64>,
+    pub(crate) completion_token_ids: Option<Vec<u64>>,
+    pub(crate) runtime: Option<Value>,
+    pub(crate) errors: Vec<String>,
+}
+
+pub(crate) fn measure_event_stream(path: &Path, warmup_steps: usize) -> EventMeasurement {
+    let (events, errors) = read_events(path);
+    let parsed = parse_structured_events(&events, warmup_steps, errors);
+    EventMeasurement {
+        steady_s_per_token: parsed.steady_s_per_token,
+        completion_token_ids: parsed.completion_token_ids,
+        runtime: parsed.runner_runtime,
+        errors: parsed.parse_errors,
+    }
+}
+
 fn read_events(path: &Path) -> (Vec<Value>, Vec<String>) {
     let mut errors = Vec::new();
     let metadata = match sys_fs::lstat(path) {
@@ -1624,7 +1645,7 @@ fn append_jsonl(file: &mut File, path: &Path, value: &Value) -> Result<()> {
     })
 }
 
-fn utc_now() -> Result<String> {
+pub(crate) fn utc_now() -> Result<String> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| DeltafinError::new("system clock precedes the Unix epoch"))?;

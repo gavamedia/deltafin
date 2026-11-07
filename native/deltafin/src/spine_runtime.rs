@@ -8,10 +8,16 @@
 //! throughout upload and the later layer computation owned by the engine.
 
 use crate::error::{DeltafinError, Result};
-use crate::program::LayerSpinePlan;
-use crate::provider::{BoundSpineLayerReport, NativeProviderSession, SpineLayerRetention};
+use crate::program::{LayerSpinePlan, SpineTensorDescriptorV1};
+use crate::provider::{
+    BoundSpineLayerReport, NativeProviderSession, SessionInner, SpineLayerRetention,
+};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use crate::spine_source_use::{ReclaimAdmission, SpineSourceUseController};
-use crate::storage::{LayerBuffers, ReadPriority, ReadStats, ReadTicket, Reader};
+use crate::storage::{
+    LayerBuffers, ReadPriority, ReadStats, ReadTicket, Reader, UnifiedBufferHooks,
+};
 use std::time::{Duration, Instant};
 
 const K3_LAYER_COUNT: u32 = 93;
@@ -42,7 +48,88 @@ pub struct SpineBindStats {
 
 struct PendingRead {
     layer: u32,
+    source: PendingSource,
+}
+
+enum PendingSource {
+    Ticket(ReadTicket),
+    /// The stager waits for the read and then stages the layer on the
+    /// provider, so its upload overlaps the current layer's compute.
+    Staging(Receiver<StagedRead>),
+}
+
+/// One layer for the stager to read and upload.
+struct StageJob {
+    session: Arc<SessionInner>,
     ticket: ReadTicket,
+    layer: u32,
+    generation: u64,
+    descriptors: Vec<SpineTensorDescriptorV1>,
+    done: SyncSender<StagedRead>,
+}
+
+/// The one thread that stages every transient layer for a pipeline.
+///
+/// It must outlive the run: LibTorch's OpenMP gives each new native thread
+/// that reaches it a worker team of its own and keeps that team after the
+/// thread exits. A thread per layer left about 23 idle threads behind each,
+/// 77,000 after 40 tokens, and decode slowed from 9 to 33 s/token.
+struct SpineStager {
+    /// Dropping it closes the queue; the worker then ends after the job in
+    /// hand, unjoined like the per-layer threads before it.
+    jobs: Sender<StageJob>,
+}
+
+impl SpineStager {
+    fn start() -> Result<Self> {
+        let (jobs, queue) = std::sync::mpsc::channel::<StageJob>();
+        std::thread::Builder::new()
+            .name("deltafin-spine-stage".into())
+            .spawn(move || {
+                for job in queue {
+                    let read = job.ticket.wait();
+                    let stage_error = read.as_ref().ok().and_then(|(buffers, _)| {
+                        job.session
+                            .stage_spine_layer(job.layer, job.generation, &job.descriptors, buffers)
+                            .err()
+                    });
+                    // The pipeline may have given up on this layer already.
+                    let _ = job.done.send(StagedRead { read, stage_error });
+                }
+            })
+            .map_err(|error| DeltafinError::new(format!("start the spine stager: {error}")))?;
+        Ok(Self { jobs })
+    }
+
+    fn submit(&self, job: StageJob) -> Result<()> {
+        self.jobs
+            .send(job)
+            .map_err(|_| DeltafinError::new("the spine stager has stopped"))
+    }
+}
+
+struct StagedRead {
+    read: Result<(LayerBuffers, ReadStats)>,
+    /// Why the provider refused to stage; the bind then uploads as usual.
+    stage_error: Option<DeltafinError>,
+}
+
+impl PendingRead {
+    fn wait(self) -> Result<(LayerBuffers, ReadStats, Option<DeltafinError>)> {
+        match self.source {
+            PendingSource::Ticket(ticket) => {
+                ticket.wait().map(|(buffers, read)| (buffers, read, None))
+            }
+            PendingSource::Staging(done) => {
+                let staged = done
+                    .recv()
+                    .map_err(|_| DeltafinError::new("the spine stager thread panicked"))?;
+                staged
+                    .read
+                    .map(|(buffers, read)| (buffers, read, staged.stage_error))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +158,10 @@ pub struct SpinePipeline {
     /// borrowed slab is unused, no read, bind, or source-use transition may
     /// recycle this pipeline's arenas in the current process.
     poisoned: bool,
+    /// Stage each transient layer's upload as soon as its read lands (CUDA).
+    staging: bool,
+    /// Started with the first staged layer.
+    stager: Option<SpineStager>,
 }
 
 impl SpinePipeline {
@@ -83,6 +174,20 @@ impl SpinePipeline {
         arena_slots: usize,
         resident_prefix_layers: u32,
     ) -> Result<Self> {
+        Self::with_resident_prefix_and_hooks(
+            read_workers,
+            arena_slots,
+            resident_prefix_layers,
+            None,
+        )
+    }
+
+    pub(crate) fn with_resident_prefix_and_hooks(
+        read_workers: usize,
+        arena_slots: usize,
+        resident_prefix_layers: u32,
+        unified: Option<UnifiedBufferHooks>,
+    ) -> Result<Self> {
         if arena_slots < 2 {
             return Err(DeltafinError::new(
                 "spine pipeline needs at least two arena slots for safe read/upload overlap",
@@ -94,7 +199,12 @@ impl SpinePipeline {
             )));
         }
         Ok(Self {
-            reader: Reader::with_arena_capacity(read_workers, arena_slots)?,
+            reader: Reader::with_arena_capacity_and_hooks(
+                read_workers,
+                arena_slots,
+                None,
+                unified,
+            )?,
             pending: None,
             generation: 0,
             resident_prefix_target: resident_prefix_layers,
@@ -103,7 +213,20 @@ impl SpinePipeline {
             provider_identity: None,
             source_uses: SpineSourceUseController::default(),
             poisoned: false,
+            staging: false,
+            stager: None,
         })
+    }
+
+    /// Upload every transient layer on a provider side stream as soon as its
+    /// read lands, while the layer before it computes. The provider must hold
+    /// two transient layers at once.
+    pub fn enable_staging(&mut self) {
+        self.staging = true;
+    }
+
+    pub fn staging(&self) -> bool {
+        self.staging
     }
 
     fn require_healthy(&self) -> Result<()> {
@@ -145,6 +268,34 @@ impl SpinePipeline {
         self.resident_storage_bytes
     }
 
+    /// Shorten the resident prefix to `keep` layers, in the provider and here,
+    /// and return the provider bytes released. Later passes stream the
+    /// released layers like any other transient layer.
+    pub fn release_resident_tail(
+        &mut self,
+        provider: &NativeProviderSession,
+        keep: u32,
+    ) -> Result<u64> {
+        self.require_healthy()?;
+        if keep >= self.resident_prefix_layers() {
+            return Ok(0);
+        }
+        if self.provider_identity != Some(provider.identity()) {
+            return Err(DeltafinError::new(
+                "spine pipeline cannot release retained layers of a different provider session",
+            ));
+        }
+        let released = provider.release_resident_spine_tail(keep)?;
+        let dropped = self
+            .resident
+            .drain(keep as usize..)
+            .map(|resident| resident.binding.resident_storage_bytes)
+            .sum::<u64>();
+        self.resident_storage_bytes = self.resident_storage_bytes.saturating_sub(dropped);
+        self.resident_prefix_target = keep;
+        Ok(released)
+    }
+
     fn retained(&self, layer: u32) -> Option<ResidentBinding> {
         self.resident
             .get(layer as usize)
@@ -152,17 +303,45 @@ impl SpinePipeline {
             .filter(|binding| binding.layer == layer)
     }
 
-    fn next_pending(&self, next: Option<&LayerSpinePlan>) -> Result<Option<PendingRead>> {
-        next.filter(|plan| self.retained(plan.layer()).is_none())
-            .map(|plan| {
-                self.reader
-                    .submit(plan.read_plan(), ReadPriority::Demand)
-                    .map(|ticket| PendingRead {
-                        layer: plan.layer(),
-                        ticket,
-                    })
-            })
-            .transpose()
+    /// Submit the next layer's read. `generation` is the one its bind will
+    /// take, which a staged upload must carry.
+    fn next_pending(
+        &mut self,
+        provider: &NativeProviderSession,
+        next: Option<&LayerSpinePlan>,
+        generation: u64,
+    ) -> Result<Option<PendingRead>> {
+        let Some(plan) = next.filter(|plan| self.retained(plan.layer()).is_none()) else {
+            return Ok(None);
+        };
+        let ticket = self.reader.submit(plan.read_plan(), ReadPriority::Demand)?;
+        let layer = plan.layer();
+        // Retained layers bind once into the prefix; only transient ones stage.
+        if !self.staging || layer < self.resident_prefix_target {
+            return Ok(Some(PendingRead {
+                layer,
+                source: PendingSource::Ticket(ticket),
+            }));
+        }
+        if self.stager.is_none() {
+            self.stager = Some(SpineStager::start()?);
+        }
+        let (done, staged) = std::sync::mpsc::sync_channel(1);
+        self.stager
+            .as_ref()
+            .expect("the stager was started above")
+            .submit(StageJob {
+                session: provider.lease(),
+                ticket,
+                layer,
+                generation,
+                descriptors: plan.descriptors().to_vec(),
+                done,
+            })?;
+        Ok(Some(PendingRead {
+            layer,
+            source: PendingSource::Staging(staged),
+        }))
     }
 
     /// Start the first layer read. A pipeline may have only one unpublished
@@ -180,7 +359,9 @@ impl SpinePipeline {
         }
         self.pending = Some(PendingRead {
             layer: plan.layer(),
-            ticket: self.reader.submit(plan.read_plan(), ReadPriority::Demand)?,
+            source: PendingSource::Ticket(
+                self.reader.submit(plan.read_plan(), ReadPriority::Demand)?,
+            ),
         });
         Ok(())
     }
@@ -253,7 +434,8 @@ impl SpinePipeline {
                 )));
             }
             let prefetch_started = profile.then(Instant::now);
-            let next_pending = self.next_pending(next)?;
+            let next_pending =
+                self.next_pending(provider, next, self.generation.saturating_add(1))?;
             let next_prefetch_submit = profiled_elapsed(prefetch_started);
             let next_prefetch_started = next_pending.is_some();
             self.pending = next_pending;
@@ -303,21 +485,28 @@ impl SpinePipeline {
             Some(pending) => pending,
             None => PendingRead {
                 layer: current.layer(),
-                ticket: self
-                    .reader
-                    .submit(current.read_plan(), ReadPriority::Demand)?,
+                source: PendingSource::Ticket(
+                    self.reader
+                        .submit(current.read_plan(), ReadPriority::Demand)?,
+                ),
             },
         };
 
+        // With staging this also waits for the layer's upload to finish.
         let read_wait_started = profile.then(Instant::now);
-        let (buffers, read) = pending.ticket.wait()?;
+        let (buffers, read, stage_error) = pending.wait()?;
         let read_wait = profiled_elapsed(read_wait_started);
+        if let Some(error) = stage_error {
+            eprintln!("[native] CUDA spine staging off: {error}");
+            self.staging = false;
+        }
         // This is the already-selected next layer in a serialized target
         // pass, not speculative work. Demand admission lets a two-slot arena
         // hold current upload + next read without deadlocking behind the
         // unrelated-prefetch reserve. Already-retained successors need no I/O.
         let prefetch_started = profile.then(Instant::now);
-        let next_pending = self.next_pending(next)?;
+        let next_pending =
+            self.next_pending(provider, next, self.generation.saturating_add(2))?;
         let next_prefetch_submit = profiled_elapsed(prefetch_started);
         let generation = self
             .generation
@@ -778,6 +967,45 @@ mod tests {
                 .unwrap()
                 .values,
             &[5.0, 6.0]
+        );
+    }
+
+    #[test]
+    fn a_released_prefix_tail_streams_on_the_next_pass() {
+        let (_first_source, first) = tiny_plan(0, [0x80, 0x3f, 0x00, 0x40]);
+        let (_second_source, second) = tiny_plan(1, [0x40, 0x40, 0x80, 0x40]);
+        let provider = NativeProviderSession::target(crate::platform::Device::Cpu).unwrap();
+        let mut pipeline = SpinePipeline::with_resident_prefix(2, 2, 2).unwrap();
+        pipeline.prime(&first).unwrap();
+        pipeline.bind_current(&provider, &first, Some(&second)).unwrap();
+        pipeline.bind_current(&provider, &second, None).unwrap();
+        assert_eq!(pipeline.resident_storage_bytes(), 16);
+
+        assert_eq!(pipeline.release_resident_tail(&provider, 1).unwrap(), 8);
+        assert_eq!(pipeline.resident_prefix_target(), 1);
+        assert_eq!(pipeline.resident_prefix_layers(), 1);
+        assert_eq!(pipeline.resident_storage_bytes(), 8);
+        // Releasing nothing is a no-op.
+        assert_eq!(pipeline.release_resident_tail(&provider, 1).unwrap(), 0);
+
+        pipeline.prime(&first).unwrap();
+        let first_reused = pipeline
+            .bind_current(&provider, &first, Some(&second))
+            .unwrap();
+        assert!(first_reused.reused_resident);
+        assert!(first_reused.next_prefetch_started);
+        let second_streamed = pipeline.bind_current(&provider, &second, None).unwrap();
+        assert!(!second_streamed.reused_resident);
+        assert_eq!(
+            second_streamed.binding.retention,
+            SpineLayerRetention::Transient
+        );
+        assert_eq!(
+            &*provider
+                .read_spine_tensor_f32(1, second_streamed.generation, 1, SpineComponent::Data, 2)
+                .unwrap()
+                .values,
+            &[3.0, 4.0]
         );
     }
 

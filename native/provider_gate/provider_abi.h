@@ -201,6 +201,12 @@ typedef uint64_t DeltafinProviderSpineSourceUseHandleV2;
 enum DeltafinProviderDSparkCreateFlagV1 {
   /* Explicitly model-free compact geometry for native/Rust ABI tests only. */
   DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1 = 1u << 0,
+  /*
+   * Kimi K3.1 Pro's pinned DSpark geometry (96 heads, Markov rank 512, rope
+   * theta 1e6 without all-dimension mscale) and its causal query block.
+   * Without this flag a production create admits only the K3 draft.
+   */
+  DELTAFIN_PROVIDER_DSPARK_K31_V1 = 1u << 1,
 };
 
 enum DeltafinProviderDSparkScalarTypeV1 {
@@ -1295,6 +1301,11 @@ enum DeltafinProviderTargetSequenceBeginFlagV1 {
    * with the DSpark capture; exposed through the same opaque rows tensor.
    */
   DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_EAGLE3_V1 = 1u << 2,
+  /*
+   * Retain BF16 post-layer target rows at the five K3.1 DSpark boundaries
+   * (zero-based 75, 79, 83, 87, 91). Exclusive with both captures above.
+   */
+  DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_DSPARK_K31_V1 = 1u << 3,
 };
 
 enum DeltafinProviderTargetSequenceStateV1 {
@@ -1608,9 +1619,14 @@ typedef struct DeltafinProviderTargetSequenceFinishPlannedExpertsRequestV1 {
   uint32_t missing_count;
   uint32_t flags;
   uint16_t missing_experts[DELTAFIN_PROVIDER_TARGET_SEQUENCE_MAX_EXPERTS_V1];
+  /* Exactly one form carries the misses' bytes, or neither when every
+   * planned expert is device-resident: one canonical expert-major slab, or
+   * one borrowed pointer per miss (host-tier spans upload in place). */
   const uint8_t* expert_major_bytes;
   uint64_t expert_major_length;
-  uint64_t reserved[4];
+  const uint8_t* const* expert_span_pointers;
+  uint64_t expert_span_pointer_count;
+  uint64_t reserved[2];
 } DeltafinProviderTargetSequenceFinishPlannedExpertsRequestV1;
 
 typedef struct DeltafinProviderTargetSequenceTailReportV1 {
@@ -1720,6 +1736,14 @@ int32_t deltafin_provider_memory_snapshot_v1(
     char* error,
     size_t error_capacity);
 
+/* Release the resident spine prefix down to `request->resource` layers.
+ * Released layers stream through the transient slot afterwards. */
+int32_t deltafin_provider_release_resident_spine_tail_v1(
+    const DeltafinProviderResourceRequestV1* request,
+    uint64_t* released_bytes,
+    char* error,
+    size_t error_capacity);
+
 int32_t deltafin_provider_target_pilot_enable_v1(
     const DeltafinProviderResourceRequestV1* request,
     DeltafinProviderTargetPilotEnableReportV1* report,
@@ -1751,6 +1775,52 @@ int32_t deltafin_provider_metal_expert_cache_flush_v1(
 int32_t deltafin_provider_metal_expert_cache_stats_v1(
     const DeltafinProviderResourceRequestV1* request,
     DeltafinProviderMetalExpertCacheStatsReportV1* report,
+    char* error,
+    size_t error_capacity);
+
+/*
+ * Page-locked (pinned) host arena allocation for the CUDA provider. The reader
+ * fills the returned buffer straight from disk and the provider's H2D copies
+ * become direct DMAs instead of staged pageable transfers. Requires an open
+ * CUDA provider session; otherwise the caller keeps the pageable arena.
+ */
+/* `kind` selects the arena whose pinned flag the provider records: 0 = spine,
+ * 1 = expert. The two are tracked separately so one may stay pageable. */
+int32_t deltafin_provider_alloc_pinned_v1(
+    uint64_t session,
+    uint64_t bytes,
+    uint64_t alignment,
+    uint64_t kind,
+    void** out_pointer,
+    char* error,
+    size_t error_capacity);
+
+int32_t deltafin_provider_free_pinned_v1(
+    uint64_t session,
+    void* pointer,
+    char* error,
+    size_t error_capacity);
+
+/*
+ * Startup measurement of the CUDA host->device link: bytes per second from
+ * page-locked and from pageable host memory, each the fastest of `bursts`
+ * copies of `burst_bytes`. A rate of zero means that source could not be
+ * measured; the call itself fails only for an invalid request.
+ */
+typedef struct DeltafinProviderCudaLinkProbeReportV1 {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  uint64_t burst_bytes;
+  double pinned_bytes_per_second;
+  double pageable_bytes_per_second;
+  uint32_t bursts;
+  uint32_t reserved0;
+  uint64_t reserved[2];
+} DeltafinProviderCudaLinkProbeReportV1;
+
+int32_t deltafin_provider_cuda_link_probe_v1(
+    uint64_t session,
+    DeltafinProviderCudaLinkProbeReportV1* report,
     char* error,
     size_t error_capacity);
 
@@ -1819,6 +1889,20 @@ int32_t deltafin_provider_bind_spine_layer_v1(
 int32_t deltafin_provider_bind_spine_layer_v2(
     const DeltafinProviderBindSpineLayerRequestV2* request,
     DeltafinProviderBindSpineLayerReportV2* report,
+    char* error,
+    size_t error_capacity);
+
+/*
+ * CUDA only: upload a transient, fully quantized spine layer ahead of its
+ * bind, on a side stream and without holding the session lock, so the copy
+ * runs while the previous layer computes. The request is exactly the later
+ * bind's (flags 0, the same buffers and generation); that bind then publishes
+ * the staged layer instead of uploading it. The call returns once the copy
+ * is complete, so the caller may release its buffers afterwards. A staged
+ * layer that the next bind does not name is discarded.
+ */
+int32_t deltafin_provider_stage_spine_layer_v1(
+    const DeltafinProviderBindSpineLayerRequestV1* request,
     char* error,
     size_t error_capacity);
 

@@ -91,6 +91,26 @@ Or, if you don't have enough disk space:
 
 `setup --stream` installs the resident model and fetches exact experts on-demand only, initially running far more slowly when routes have no local cache yet. As you build up your cache over time, this can be a way to save space, storing only the parts of the model you use, running entirely off cache on disk.
 
+#### Kimi K3.1 Pro (experimental, short context)
+
+Add `--target k3.1` to install [Kimi K3.1 Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) instead (pinned at `d9e99b0792a5e93b78ea9bea62a68167e36ddd9e`):
+
+```bash
+./target/release/deltafin setup --full --target k3.1
+```
+
+If you already have the checkpoint locally (for example from `hf download moonshotai/Kimi-K3.1-Pro --revision d9e99b0792a5e93b78ea9bea62a68167e36ddd9e --local-dir <DIR>`), install the metadata and then convert from disk instead of downloading 1.56 TB again:
+
+```bash
+./target/release/deltafin setup-k3 --meta-only --target k3.1
+./target/release/deltafin fetch-weights --from-local <DIR>
+./target/release/deltafin convert-spine-int8
+```
+
+`--from-local` first checks every shard's size and Safetensors header against the pinned inventory, and refuses a Hugging Face download receipt that names another revision. It works for K3 as well.
+
+K3.1 keeps every K3 tensor's name and shape. Its 24 full-attention layers become *Gated DSA*: a sparse indexer picks the 2,048 highest-scoring earlier positions for each query. While a context holds at most 2,048 tokens, that selection is every position, so Deltafin's dense MLA computes K3.1 exactly. vLLM's K3.1 path also attends densely in that range. Deltafin does not implement the indexer yet, so a K3.1 context (prompt plus generated tokens) is limited to **2,048 tokens**, and longer requests are refused rather than approximated. One model root holds one target; use a separate `--model-root` to keep both. On a K3.1 root, setup installs K3.1's own draft, [Inferact's Kimi-K3.1-Pro-DSpark-preview](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) (5.37 GB, into `k31-draft-dspark`; `deltafin setup-dspark` alone adds it to an existing root). It reads different target layers than the K3 draft, and like vLLM, Deltafin runs its seven-token query block causally, as its config asks. As with every draft, it never changes K3.1's output, only how many tokens are confirmed per target pass.
+
 #### Default DSpark (and optional Qwen)
 
 The normal setup includes [Inferact's Kimi-K3-DSpark](https://huggingface.co/Inferact/Kimi-K3-DSpark). It takes **6.635 GiB on disk** and approximately **4.49 GiB** when admitted at runtime. Deltafin avoids materializing DSpark's redundant copy of K3's embedding. Chat and server requests use DSpark automatically when beneficial; any failures, insufficient headroom, or bad live economics simply leaves full K3 running by itself.

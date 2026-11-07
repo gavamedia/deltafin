@@ -775,14 +775,18 @@ impl<B: DraftBackend> DSparkRuntime<B> {
         let Some(active) = self.active.as_mut() else {
             return;
         };
+        let reason = reason.into();
         if active.proposals_enabled {
             self.metrics.runtime_disables += 1;
+            // A disable is rare and otherwise invisible: the request simply
+            // continues without proposals.
+            eprintln!("[native] draft proposals disabled for this request: {reason}");
         }
         active.proposals_enabled = false;
         if let Some(aligned) = state_aligned {
             active.state_aligned = aligned;
         }
-        active.reason = Some(reason.into());
+        active.reason = Some(reason);
         active.disable_category = category;
     }
 
@@ -950,6 +954,14 @@ impl<B: DraftBackend> DSparkRuntime<B> {
             self.metrics.enabled_sessions += 1;
         } else {
             self.metrics.disabled_sessions += 1;
+            // Only a loaded draft that sits out is news; an absent or
+            // switched-off draft would repeat this on every request.
+            if self.mode != Mode::Off
+                && self.backend.is_some()
+                && let Some(reason) = self.active.as_ref().and_then(|active| active.reason.as_ref())
+            {
+                eprintln!("[native] draft proposals start disabled for this request: {reason}");
+            }
         }
         debug_assert_eq!(self.metrics.target_reprefill_requests, 0);
         Ok(lease)

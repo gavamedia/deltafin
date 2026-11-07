@@ -72,6 +72,8 @@ static_assert(offsetof(DeltafinProviderMemoryReportV1, active_bytes) == 32,
               "provider memory report byte fields moved");
 static_assert(sizeof(DeltafinProviderTargetPilotEnableReportV1) == 64,
               "target PILOT enable report ABI v1 layout changed");
+static_assert(sizeof(DeltafinProviderCudaLinkProbeReportV1) == 56,
+              "CUDA link probe report ABI v1 layout changed");
 static_assert(
     offsetof(DeltafinProviderTargetPilotEnableReportV1, reserve_bytes) == 24,
     "target PILOT enable reserve offset changed");
@@ -297,6 +299,12 @@ static_assert(
     offsetof(DeltafinProviderTargetSequenceFinishPlannedExpertsRequestV1,
              missing_experts) == 60,
     "target-sequence CUDA planned-finish miss offset changed");
+static_assert(
+    offsetof(DeltafinProviderTargetSequenceFinishPlannedExpertsRequestV1,
+             expert_span_pointers) ==
+        offsetof(DeltafinProviderTargetSequenceFinishPlannedExpertsRequestV1,
+                 expert_major_bytes) + 16,
+    "target-sequence CUDA planned-finish scattered pointer offset changed");
 static_assert(
     offsetof(DeltafinProviderTargetSequenceFinishExpertsReportV1,
              layer_index) == 24,
@@ -765,6 +773,12 @@ struct Session {
   std::uint64_t resident_spine_storage_bytes = 0;
   std::unique_ptr<SpineLayerSlot> transient_spine_layer;
   std::uint64_t last_spine_generation = 0;
+  // CUDA spine staging: the stager uploads the next transient layer through a
+  // side-stream copier, and the bind naming its layer and generation
+  // publishes it. Uploads serialize on `spine_stage_mutex`, never on `mutex`,
+  // which guards only the hand-off of `staged_spine_layer`.
+  std::mutex spine_stage_mutex;
+  std::unique_ptr<SpineLayerSlot> staged_spine_layer;
   std::array<std::unique_ptr<SpineLayerSlot>, 2> target_global_groups;
   std::unique_ptr<deltafin::provider_internal::TargetTailWeights> target_tail;
   // Each slot is published at most once, after its complete authoritative
@@ -1506,6 +1520,25 @@ std::vector<SpineUploadRun> plan_spine_uploads(
   return runs;
 }
 
+// Set while the spine stager uploads: the copier its copies go through.
+thread_local deltafin::provider_internal::CudaCopyStream* t_spine_copy_stream =
+    nullptr;
+
+class SpineCopyStreamScope {
+ public:
+  explicit SpineCopyStreamScope(
+      std::unique_ptr<deltafin::provider_internal::CudaCopyStream> copier)
+      : copier_(std::move(copier)) {
+    t_spine_copy_stream = copier_.get();
+  }
+  ~SpineCopyStreamScope() { t_spine_copy_stream = nullptr; }
+  SpineCopyStreamScope(const SpineCopyStreamScope&) = delete;
+  SpineCopyStreamScope& operator=(const SpineCopyStreamScope&) = delete;
+
+ private:
+  std::unique_ptr<deltafin::provider_internal::CudaCopyStream> copier_;
+};
+
 at::Tensor upload_spine_cpu(const at::Tensor& source_cpu,
                             const std::uint64_t expected_elements,
                             const at::ScalarType target_type,
@@ -1523,7 +1556,11 @@ at::Tensor upload_spine_cpu(const at::Tensor& source_cpu,
   at::Tensor uploaded = at::empty(
       {static_cast<std::int64_t>(expected_elements)},
       at::TensorOptions().dtype(target_type).device(device));
-  uploaded.copy_(source_cpu, false);
+  if (t_spine_copy_stream != nullptr && device.is_cuda()) {
+    t_spine_copy_stream->copy_blocking(uploaded, source_cpu);
+  } else {
+    uploaded.copy_(source_cpu, false);
+  }
   const bool matching_device = uploaded.device().type() == device.type() &&
       (!device.has_index() || uploaded.device().index() == device.index());
   if (!uploaded.is_contiguous() || uploaded.dim() != 1 ||
@@ -1549,8 +1586,13 @@ at::Tensor upload_direct_spine_run(
   }
   const auto* source =
       spine_component_pointer(request, run.buffer, run.begin);
-  const auto cpu_options =
+  auto cpu_options =
       at::TensorOptions().dtype(run.source_type).device(at::kCPU);
+  if (deltafin::provider_internal::cuda_spine_arena_pinned()) {
+    // The reader arena is page-locked; telling the borrowed view keeps the
+    // blocking H2D copy on CUDA's direct-DMA fast path.
+    cpu_options = cpu_options.pinned_memory(true);
+  }
   if (device.is_mps() && run.source_type == at::kUInt16 &&
       run.target_type == at::kUInt16) {
     // PyTorch/MPS may encode a nominally blocking host-to-device copy by
@@ -1589,9 +1631,13 @@ at::Tensor upload_gathered_spine_run(
     throw std::logic_error("invalid gathered spine upload run");
   }
   const std::uint64_t width = spine_scalar_width(run.source_type);
+  auto gathered_options =
+      at::TensorOptions().dtype(run.source_type).device(at::kCPU);
+  if (deltafin::provider_internal::cuda_spine_arena_pinned()) {
+    gathered_options = gathered_options.pinned_memory(true);
+  }
   const at::Tensor owned_cpu = at::empty(
-      {static_cast<std::int64_t>(run.elements)},
-      at::TensorOptions().dtype(run.source_type).device(at::kCPU));
+      {static_cast<std::int64_t>(run.elements)}, gathered_options);
   auto* destination =
       static_cast<std::uint8_t*>(owned_cpu.mutable_data_ptr());
   for (std::size_t offset = 0; offset < run.component_count; ++offset) {
@@ -4010,6 +4056,49 @@ extern "C" int32_t deltafin_provider_memory_snapshot_v1(
   });
 }
 
+extern "C" int32_t deltafin_provider_release_resident_spine_tail_v1(
+    const DeltafinProviderResourceRequestV1* request,
+    std::uint64_t* released_bytes, char* error, const size_t error_capacity) {
+  return ffi_guard(error, error_capacity, [&] {
+    require_resource_request(request,
+                             "provider resident spine release request");
+    if (released_bytes == nullptr) {
+      throw std::invalid_argument(
+          "provider resident spine release report is null");
+    }
+    const auto session = find_session(request->session);
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->require_open();
+    if (request->resource >= session->resident_spine_prefix_layers) {
+      throw std::invalid_argument(
+          "provider resident spine release must shorten the prefix");
+    }
+    // Context growth outranks retained layers: drop the prefix tail so a
+    // discrete device can stage a larger MLA generation. Any in-flight user
+    // holds its tensors by reference, so the storage is returned once the
+    // last one ends. A released layer streams through the transient slot.
+    const auto keep = static_cast<std::uint32_t>(request->resource);
+    std::uint64_t released = 0;
+    for (auto layer = session->resident_spine_prefix_layers; layer > keep;
+         --layer) {
+      auto& slot = session->resident_spine_layers[layer - 1];
+      if (slot == nullptr) {
+        throw std::logic_error("provider resident spine prefix has a gap");
+      }
+      released = checked_spine_sum(
+          released, slot->binding_stats.resident_storage_bytes,
+          "released resident spine bytes");
+      slot.reset();
+    }
+    session->resident_spine_prefix_layers = keep;
+    session->resident_spine_storage_bytes =
+        released > session->resident_spine_storage_bytes
+            ? 0
+            : session->resident_spine_storage_bytes - released;
+    *released_bytes = released;
+  });
+}
+
 extern "C" int32_t deltafin_provider_target_pilot_enable_v1(
     const DeltafinProviderResourceRequestV1* request,
     DeltafinProviderTargetPilotEnableReportV1* report, char* error,
@@ -4222,6 +4311,91 @@ extern "C" int32_t deltafin_provider_metal_expert_cache_flush_v1(
   });
 }
 
+extern "C" int32_t deltafin_provider_alloc_pinned_v1(
+    const uint64_t session_handle, const uint64_t bytes,
+    const uint64_t alignment, const uint64_t kind, void** out_pointer,
+    char* error, const size_t error_capacity) {
+  return ffi_guard(error, error_capacity, [&] {
+    if (out_pointer == nullptr) {
+      throw std::invalid_argument(
+          "provider pinned allocation needs an out pointer");
+    }
+    *out_pointer = nullptr;
+    if (bytes == 0) {
+      throw std::invalid_argument(
+          "provider pinned allocation needs a non-zero size");
+    }
+    const auto session = find_session(session_handle);
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->require_open();
+    if (!session->selected.device.is_cuda()) {
+      throw std::invalid_argument(
+          "provider pinned allocation requires the selected CUDA provider");
+    }
+    if (!deltafin::provider_internal::cuda_pinned_available()) {
+      throw std::runtime_error(
+          "provider pinned allocation needs the CUDA provider");
+    }
+    if (kind > 1) {
+      throw std::invalid_argument("provider pinned allocation has an unknown arena kind");
+    }
+    void* pointer = deltafin::provider_internal::cuda_alloc_pinned(
+        static_cast<std::size_t>(alignment), static_cast<std::size_t>(bytes),
+        static_cast<std::uint32_t>(kind));
+    if (pointer == nullptr) {
+      throw std::runtime_error("CUDA pinned arena allocation failed");
+    }
+    *out_pointer = pointer;
+  });
+}
+
+extern "C" int32_t deltafin_provider_free_pinned_v1(
+    const uint64_t session_handle, void* pointer, char* error,
+    const size_t error_capacity) {
+  return ffi_guard(error, error_capacity, [&] {
+    if (pointer == nullptr) {
+      return;
+    }
+    const auto session = find_session(session_handle);
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->require_open();
+    if (!session->selected.device.is_cuda()) {
+      throw std::invalid_argument(
+          "provider pinned release requires the selected CUDA provider");
+    }
+    deltafin::provider_internal::cuda_free_pinned(pointer);
+  });
+}
+
+extern "C" int32_t deltafin_provider_cuda_link_probe_v1(
+    const uint64_t session_handle,
+    DeltafinProviderCudaLinkProbeReportV1* report, char* error,
+    const size_t error_capacity) {
+  return ffi_guard(error, error_capacity, [&] {
+    if (report == nullptr || report->struct_size != sizeof(*report)) {
+      throw std::invalid_argument(
+          "provider CUDA link probe report does not match ABI v1");
+    }
+    const auto session = find_session(session_handle);
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->require_open();
+    if (!session->selected.device.is_cuda()) {
+      throw std::invalid_argument(
+          "provider CUDA link probe requires the selected CUDA provider");
+    }
+    const auto probe = deltafin::provider_internal::cuda_probe_host_to_device(
+        session->selected.device);
+    DeltafinProviderCudaLinkProbeReportV1 produced = {};
+    produced.struct_size = sizeof(produced);
+    produced.abi_version = DELTAFIN_PROVIDER_ABI_VERSION;
+    produced.bursts = probe.bursts;
+    produced.burst_bytes = probe.burst_bytes;
+    produced.pinned_bytes_per_second = probe.pinned_bytes_per_second;
+    produced.pageable_bytes_per_second = probe.pageable_bytes_per_second;
+    *report = produced;
+  });
+}
+
 extern "C" int32_t deltafin_provider_metal_expert_cache_stats_v1(
     const DeltafinProviderResourceRequestV1* request,
     DeltafinProviderMetalExpertCacheStatsReportV1* report, char* error,
@@ -4321,6 +4495,7 @@ extern "C" int32_t deltafin_provider_session_destroy_v1(
     session->tickets.clear();
     session->caches.clear();
     session->tensors.clear();
+    session->staged_spine_layer.reset();
     session->transient_spine_layer.reset();
     session->spine_source_uses.clear();
     for (auto& layer : session->resident_spine_layers) {
@@ -4827,13 +5002,29 @@ extern "C" int32_t deltafin_provider_bind_spine_layer_v1(
         descriptors, request->layer_index, mla_shape,
         session->selected.kind);
 
-    // Build one entirely detached candidate through the same representation-
-    // aware uploader used by globals and V2 borrowing. On CPU, large original
-    // BF16 matrices remain provider-owned uint16 checkpoint bits; norms and
-    // [1,H] residual weights are losslessly promoted to fp32.
-    auto staged = upload_validated_spine_payload(
-        *request, descriptors, *session, request->layer_index,
-        gather_mla_inputs, true, false);
+    // A layer the stager uploaded for exactly this bind is published as is;
+    // anything else it holds is stale, was never read, and is dropped.
+    std::unique_ptr<SpineLayerSlot> staged;
+    bool from_stage = false;
+    if (session->staged_spine_layer != nullptr) {
+      if (!retain &&
+          session->staged_spine_layer->layer_index == request->layer_index &&
+          session->staged_spine_layer->generation == request->generation) {
+        staged = std::move(session->staged_spine_layer);
+        from_stage = true;
+      } else {
+        session->staged_spine_layer.reset();
+      }
+    }
+    // Otherwise build one entirely detached candidate through the same
+    // representation-aware uploader used by globals and V2 borrowing. On CPU,
+    // large original BF16 matrices remain provider-owned uint16 checkpoint
+    // bits; norms and [1,H] residual weights are losslessly promoted to fp32.
+    if (!from_stage) {
+      staged = upload_validated_spine_payload(
+          *request, descriptors, *session, request->layer_index,
+          gather_mla_inputs, true, false);
+    }
 
     DeltafinProviderBindSpineLayerReportV1 produced = {};
     produced.struct_size = sizeof(produced);
@@ -4878,6 +5069,84 @@ extern "C" int32_t deltafin_provider_bind_spine_layer_v1(
       maybe_publish_compact_pilot_router(*session, *published);
     }
     *report = produced;
+  });
+}
+
+extern "C" int32_t deltafin_provider_stage_spine_layer_v1(
+    const DeltafinProviderBindSpineLayerRequestV1* request, char* error,
+    const size_t error_capacity) {
+  return ffi_guard(error, error_capacity, [&] {
+    if (request == nullptr) {
+      throw std::invalid_argument("provider stage-spine request is null");
+    }
+    require_header(request->struct_size, sizeof(*request),
+                   request->abi_version, "provider stage-spine request");
+    if (request->flags != 0 || !all_zero(request->reserved)) {
+      throw std::invalid_argument(
+          "provider stage-spine takes transient layers only and no flags");
+    }
+    if (request->layer_index >= kK3Layers || request->generation == 0) {
+      throw std::invalid_argument(
+          "provider stage-spine layer/generation is outside its contract");
+    }
+    validate_spine_buffer(request->quantized, request->quantized_length,
+                          "quantized");
+    validate_spine_buffer(request->scales, request->scales_length, "scales");
+    validate_spine_buffer(request->other, request->other_length, "other");
+    auto descriptors = validate_spine_descriptors(*request);
+    // Exact-BF16 matrices prepare through the session's shared projector,
+    // which only a locked bind may use; such a layer uploads at its bind.
+    if (std::any_of(descriptors.begin(), descriptors.end(),
+                    [](const ValidatedSpineDescriptor& descriptor) {
+                      return descriptor.raw.encoding ==
+                                 DELTAFIN_PROVIDER_SPINE_RAW_BF16_V1 &&
+                          descriptor.shape.size() == 2 &&
+                          descriptor.shape[0] > 1;
+                    })) {
+      throw std::invalid_argument(
+          "provider stage-spine takes quantized layers only");
+    }
+    const auto session = find_session(request->session);
+    const c10::InferenceMode inference_guard;
+    std::lock_guard<std::mutex> stage_lock(session->spine_stage_mutex);
+    bool gather_mla_inputs = false;
+    {
+      std::lock_guard<std::mutex> lock(session->mutex);
+      session->require_open();
+      if (!session->selected.device.is_cuda()) {
+        throw std::invalid_argument(
+            "provider stage-spine requires the selected CUDA provider");
+      }
+      if (request->generation <= session->last_spine_generation ||
+          request->layer_index < session->resident_spine_prefix_layers) {
+        throw std::invalid_argument(
+            "provider stage-spine generation/layer conflicts with published state");
+      }
+      const auto mla_shape = (session->flags & kSyntheticMlaFlag) != 0
+          ? deltafin::provider_internal::MlaShape::small_canary()
+          : deltafin::provider_internal::MlaShape::k3();
+      gather_mla_inputs = should_gather_mla_input_weights(
+          descriptors, request->layer_index, mla_shape,
+          session->selected.kind);
+      session->staged_spine_layer.reset();
+    }
+    // The uploader reads only the session's immutable device and flags. Its
+    // allocations and any device work stay on this thread's current (compute)
+    // stream; only the host-to-device copies move to the side stream.
+    std::unique_ptr<SpineLayerSlot> staged;
+    {
+      const SpineCopyStreamScope copies(
+          deltafin::provider_internal::cuda_copy_stream(
+              session->selected.device));
+      staged = upload_validated_spine_payload(
+          *request, descriptors, *session, request->layer_index,
+          gather_mla_inputs, true, false);
+    }
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->require_open();
+    if (request->generation > session->last_spine_generation) {
+      session->staged_spine_layer = std::move(staged);
+    }
   });
 }
 
@@ -5906,7 +6175,8 @@ void publish_target_sequence_begin(
     const deltafin::provider_internal::TargetSequenceMode mode,
     const bool capture_dspark_rows, const bool full_commit_only,
     DeltafinProviderTargetSequenceBeginReportV1* report,
-    const bool capture_eagle3_rows = false) {
+    const bool capture_eagle3_rows = false,
+    const bool capture_dspark_k31_rows = false) {
   require_target_session(session);
   if (session.selected.device.is_cuda()) {
     deltafin::provider_internal::enforce_authoritative_cuda_fp32_precision();
@@ -5951,7 +6221,7 @@ void publish_target_sequence_begin(
   auto sequence =
       std::make_unique<deltafin::provider_internal::TargetSequenceTape>(
           bindings, std::move(hidden_rows), mode, capture_dspark_rows,
-          full_commit_only, capture_eagle3_rows);
+          full_commit_only, capture_eagle3_rows, capture_dspark_k31_rows);
   const auto handle = session.allocate_resource();
   const std::uint32_t positions =
       static_cast<std::uint32_t>(sequence->position_count());
@@ -6900,7 +7170,8 @@ extern "C" int32_t deltafin_provider_target_sequence_begin_bf16_v1(
         (request->flags &
          ~(DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_DSPARK_V1 |
            DELTAFIN_PROVIDER_TARGET_SEQUENCE_FULL_COMMIT_ONLY_V1 |
-           DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_EAGLE3_V1)) != 0 ||
+           DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_EAGLE3_V1 |
+           DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_DSPARK_K31_V1)) != 0 ||
         request->reserved0 != 0 ||
         !all_zero(request->reserved)) {
       throw std::invalid_argument(
@@ -6953,9 +7224,13 @@ extern "C" int32_t deltafin_provider_target_sequence_begin_bf16_v1(
     const bool capture_eagle3_rows =
         (request->flags &
          DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_EAGLE3_V1) != 0;
+    const bool capture_dspark_k31_rows =
+        (request->flags &
+         DELTAFIN_PROVIDER_TARGET_SEQUENCE_CAPTURE_DSPARK_K31_V1) != 0;
     publish_target_sequence_begin(*session, std::move(hidden_rows), mode,
                                   capture_dspark_rows, full_commit_only,
-                                  report, capture_eagle3_rows);
+                                  report, capture_eagle3_rows,
+                                  capture_dspark_k31_rows);
   });
 }
 
@@ -7780,11 +8055,32 @@ deltafin_provider_target_sequence_finish_planned_experts_v1(
         request->row_count >
             DELTAFIN_PROVIDER_TARGET_SEQUENCE_MAX_TILE_ROWS_V1 ||
         request->missing_count >
-            DELTAFIN_PROVIDER_TARGET_SEQUENCE_MAX_EXPERTS_V1 ||
-        (request->missing_count == 0) !=
-            (request->expert_major_bytes == nullptr)) {
+            DELTAFIN_PROVIDER_TARGET_SEQUENCE_MAX_EXPERTS_V1) {
       throw std::invalid_argument(
           "provider target-sequence planned finish has invalid bounds/pointer/flags/reserved fields");
+    }
+    const bool contiguous = request->expert_major_bytes != nullptr;
+    const bool scattered = request->expert_span_pointers != nullptr;
+    if ((contiguous && scattered) ||
+        (request->missing_count == 0) != (!contiguous && !scattered) ||
+        (scattered && (request->expert_major_length != 0 ||
+                       request->expert_span_pointer_count !=
+                           request->missing_count)) ||
+        (!scattered && request->expert_span_pointer_count != 0)) {
+      throw std::invalid_argument(
+          "provider target-sequence planned finish has invalid bounds/pointer storage: misses need exactly one canonical contiguous or scattered form");
+    }
+    if (scattered) {
+      for (std::size_t index = 0; index < request->missing_count; ++index) {
+        if (request->expert_span_pointers[index] == nullptr ||
+            std::find(request->expert_span_pointers,
+                      request->expert_span_pointers + index,
+                      request->expert_span_pointers[index]) !=
+                request->expert_span_pointers + index) {
+          throw std::invalid_argument(
+              "provider target-sequence planned scattered pointers must be non-null and distinct");
+        }
+      }
     }
     for (std::size_t index = 0; index < request->missing_count; ++index) {
       if (request->missing_experts[index] >= kK3Experts ||
@@ -7801,9 +8097,10 @@ deltafin_provider_target_sequence_finish_planned_experts_v1(
       throw std::invalid_argument(
           "provider target-sequence unused planned-miss slots must be zero");
     }
-    const std::uint64_t expected_bytes =
-        K3_RAW_V1_EXPERT_SPAN *
-        static_cast<std::uint64_t>(request->missing_count);
+    const std::uint64_t expected_bytes = scattered
+        ? 0
+        : K3_RAW_V1_EXPERT_SPAN *
+            static_cast<std::uint64_t>(request->missing_count);
     if (request->expert_major_length != expected_bytes ||
         request->expert_major_length > SIZE_MAX) {
       throw std::invalid_argument(
@@ -7872,7 +8169,12 @@ deltafin_provider_target_sequence_finish_planned_experts_v1(
                   static_cast<std::size_t>(request->expert_major_length)),
               .layout =
                   deltafin::provider_internal::MoeExpertLayout::RawV1,
-              .expert_span_bytes = K3_RAW_V1_EXPERT_SPAN};
+              .expert_span_bytes = K3_RAW_V1_EXPERT_SPAN,
+              .expert_span_pointers = scattered
+                  ? std::span<const std::uint8_t* const>(
+                        request->expert_span_pointers,
+                        static_cast<std::size_t>(request->missing_count))
+                  : std::span<const std::uint8_t* const>{}};
       session->target_sequence->finish_expert_tile(
           static_cast<std::uint16_t>(request->first_row),
           static_cast<std::uint16_t>(request->row_count),
@@ -8336,6 +8638,18 @@ DSparkModelWeights bind_dspark_roster(
   return weights;
 }
 
+// Report flags name the geometry a model was created with: none for the K3
+// draft, the K3.1 flag for its draft, and the synthetic flag for canaries.
+std::uint32_t dspark_shape_flags(const DSparkShape& shape) {
+  if (shape.is_exact_k3()) {
+    return 0u;
+  }
+  if (shape.is_exact_k31()) {
+    return static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_K31_V1);
+  }
+  return static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1);
+}
+
 DeltafinProviderDSparkReportV1 dspark_report(
     const DeltafinProviderDSparkHandleV1 handle, const DSparkModel& model,
     const std::uint32_t flags) {
@@ -8372,7 +8686,10 @@ extern "C" int32_t deltafin_provider_dspark_create_v1(
     require_header(request->struct_size, sizeof(*request), request->abi_version,
                    "DSpark create request");
     if (report->struct_size != sizeof(*report) ||
-        (request->flags & ~DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1) != 0 ||
+        (request->flags & ~(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1 |
+                            DELTAFIN_PROVIDER_DSPARK_K31_V1)) != 0 ||
+        request->flags == (DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1 |
+                           DELTAFIN_PROVIDER_DSPARK_K31_V1) ||
         !all_zero(request->reserved)) {
       throw std::invalid_argument(
           "DSpark create report/flags/reserved fields are invalid");
@@ -8383,8 +8700,10 @@ extern "C" int32_t deltafin_provider_dspark_create_v1(
     session->require_open();
     const bool synthetic =
         (request->flags & DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1) != 0;
-    const DSparkShape shape =
-        synthetic ? DSparkShape::small_canary() : DSparkShape::k3();
+    const bool k31 = (request->flags & DELTAFIN_PROVIDER_DSPARK_K31_V1) != 0;
+    const DSparkShape shape = synthetic ? DSparkShape::small_canary()
+                              : k31     ? DSparkShape::k31()
+                                        : DSparkShape::k3();
     DSparkTargetIo target_io;
     if (synthetic) {
       const std::uint64_t expected =
@@ -8491,10 +8810,7 @@ extern "C" int32_t deltafin_provider_dspark_append_target_v1(
     model->append_target_context(context, positions);
     // Both arms must share a type: GCC's -Wextra rejects mixing an unsigned
     // literal with an unscoped enumerator in a conditional expression.
-    const std::uint32_t flags =
-        model->shape().is_exact_k3()
-            ? 0u
-            : static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1);
+    const std::uint32_t flags = dspark_shape_flags(model->shape());
     *report = dspark_report(request->model, *model, flags);
   });
 }
@@ -8554,10 +8870,7 @@ extern "C" int32_t deltafin_provider_dspark_append_target_tensor_v1(
         positions);
     // Both arms must share a type: GCC's -Wextra rejects mixing an unsigned
     // literal with an unscoped enumerator in a conditional expression.
-    const std::uint32_t flags =
-        model->shape().is_exact_k3()
-            ? 0u
-            : static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1);
+    const std::uint32_t flags = dspark_shape_flags(model->shape());
     *report = dspark_report(request->model, *model, flags);
   });
 }
@@ -8616,10 +8929,7 @@ extern "C" int32_t deltafin_provider_dspark_restore_v1(
     model->cache().restore(found->second.snapshot);
     // Both arms must share a type: GCC's -Wextra rejects mixing an unsigned
     // literal with an unscoped enumerator in a conditional expression.
-    const std::uint32_t flags =
-        model->shape().is_exact_k3()
-            ? 0u
-            : static_cast<std::uint32_t>(DELTAFIN_PROVIDER_DSPARK_SYNTHETIC_V1);
+    const std::uint32_t flags = dspark_shape_flags(model->shape());
     *report = dspark_report(request->model, *model, flags);
   });
 }

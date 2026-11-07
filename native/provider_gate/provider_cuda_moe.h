@@ -64,6 +64,61 @@ struct CudaProviderMemorySnapshot {
     const at::Device& device, bool trim_unused);
 
 /*
+ * Page-locked host memory for the CUDA storage arena. A pinned source turns
+ * every H2D spine/expert transfer into a direct DMA instead of a staged
+ * pageable copy. Unavailable without the CUDA provider; callers then keep the
+ * ordinary Rust-allocated (pageable) arena.
+ */
+bool cuda_pinned_available() noexcept;
+/* `kind` 0 = spine arena, 1 = expert arena. */
+void* cuda_alloc_pinned(std::size_t alignment, std::size_t bytes,
+                        std::uint32_t kind);
+void cuda_free_pinned(void* pointer) noexcept;
+
+/*
+ * Host->device bandwidth of this machine's link, measured at startup: the same
+ * bytes copied from page-locked and from pageable host memory. Each source is
+ * copied as several bursts and the fastest burst is the figure, because a
+ * disturbance (a link still in a low-power state, other DMA) only ever slows a
+ * correctly timed copy. A rate of zero means that source could not be measured.
+ */
+struct CudaLinkProbe {
+  double pinned_bytes_per_second = 0.0;
+  double pageable_bytes_per_second = 0.0;
+  std::uint64_t burst_bytes = 0;
+  std::uint32_t bursts = 0;
+};
+
+[[nodiscard]] CudaLinkProbe cuda_probe_host_to_device(const at::Device& device);
+
+/*
+ * Host-to-device copies on a pooled side stream, so a background thread's
+ * uploads run beside the compute stream instead of queueing behind it. The
+ * target stays allocated from the calling thread's current stream, whose
+ * cached memory it then reuses; each copy therefore first waits until that
+ * stream has passed everything queued so far, after which no queued kernel
+ * can still read memory the target reuses.
+ */
+class CudaCopyStream {
+ public:
+  virtual ~CudaCopyStream() = default;
+  /* Copies `source` into `target` and returns once the copy is complete. */
+  virtual void copy_blocking(at::Tensor& target, const at::Tensor& source) = 0;
+};
+
+[[nodiscard]] std::unique_ptr<CudaCopyStream> cuda_copy_stream(
+    const at::Device& device);
+
+/*
+ * True once this process has handed out at least one pinned slab for the given
+ * arena, so a borrowed reader-arena view can be marked pinned and its H2D copy
+ * becomes a direct DMA instead of a staged pageable transfer. The spine and
+ * expert arenas are tracked separately.
+ */
+bool cuda_spine_arena_pinned() noexcept;
+bool cuda_expert_arena_pinned() noexcept;
+
+/*
  * Emitted only after a classified allocator failure and a successful stream
  * drain. Callers must still require an automatic backend request before using
  * the pinned plan for an exact CPU reconstruction.

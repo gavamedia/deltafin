@@ -1,4 +1,5 @@
-//! Native, fail-closed installer for the pinned, data-only K3 DSpark checkpoint.
+//! Native, fail-closed installer for the pinned, data-only DSpark checkpoints
+//! (K3's draft, or the K3.1 Pro draft when that target is installed).
 //!
 //! Network access is delegated to an in-process libcurl transport. Every byte
 //! accepted from it is independently bounded, schema checked, length pinned,
@@ -7,17 +8,16 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use crate::cli::SetupDSparkArgs;
 use crate::dspark_checkpoint::{
-    CHECKPOINT_BASENAME, DSparkCheckpoint, DSparkConfig, OFFICIAL_CHECKPOINT_BYTES,
-    OFFICIAL_CONFIG_BYTES, OFFICIAL_HEADER_BYTES, OFFICIAL_MODEL_ID, OFFICIAL_PARAMETER_COUNT,
-    OFFICIAL_REVISION, OFFICIAL_TENSOR_COUNT, OFFICIAL_WEIGHTS_SHA256, digest_from_hex,
-    strict_json, validate_official_config_bytes, validate_official_safetensors_prefix,
+    CHECKPOINT_BASENAME, DSparkArtifact, DSparkCheckpoint, DSparkConfig,
+    DSparkFile as FileSpec, digest_from_hex, strict_json, validate_config_bytes,
+    validate_safetensors_prefix,
 };
 use crate::error::{DeltafinError, Result};
 use crate::sys::fs::{self as sys_fs, Open};
@@ -27,8 +27,6 @@ use crate::trusted_download::{
     verify_regular_digest,
 };
 
-const BASE_URL: &str = "https://huggingface.co/Inferact/Kimi-K3-DSpark/resolve/cf6b8244620e7ea4b0651d214f28e89eac75bed6/";
-const TREE_URL: &str = "https://huggingface.co/api/models/Inferact/Kimi-K3-DSpark/tree/cf6b8244620e7ea4b0651d214f28e89eac75bed6?recursive=true&expand=true";
 const MANIFEST_NAME: &str = "deltafin-dspark-manifest.json";
 const SPOTLIGHT_MARKER: &str = ".metadata_never_index";
 const USER_AGENT: &str = "deltafin-dspark-setup/1";
@@ -40,73 +38,56 @@ const DANGEROUS_SUFFIXES: &[&str] = &[
     ".zip", ".tar", ".tgz", ".gz", ".7z",
 ];
 
-#[derive(Clone, Copy)]
-struct FileSpec {
-    name: &'static str,
-    size: u64,
-    sha256: &'static str,
-}
-
-const FILE_SPECS: [FileSpec; 5] = [
-    FileSpec {
-        name: ".gitattributes",
-        size: 1_519,
-        sha256: "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361",
-    },
-    FileSpec {
-        name: "LICENSE",
-        size: 3_065,
-        sha256: "20c797ce19af0c17de52c6afb144644768a591c521655f5ebf5712c9850f2887",
-    },
-    FileSpec {
-        name: "README.md",
-        size: 6_316,
-        sha256: "4734eec1b55b5b40b4050512a029808aea117f24440dcaf27815efd1127a88dc",
-    },
-    FileSpec {
-        name: "config.json",
-        size: OFFICIAL_CONFIG_BYTES,
-        sha256: "5a3c2f4f91c965ed93b14de5f12a4e9c17fd98d8c99916ed2deb26ce8702f970",
-    },
-    FileSpec {
-        name: CHECKPOINT_BASENAME,
-        size: OFFICIAL_CHECKPOINT_BYTES,
-        sha256: OFFICIAL_WEIGHTS_SHA256,
-    },
-];
-
 pub(crate) fn run(arguments: SetupDSparkArgs) -> Result<()> {
-    let destination = arguments.destination.unwrap_or_else(default_destination);
+    let root = default_root();
+    let artifact = match arguments.target {
+        Some(target) => DSparkArtifact::for_target(target.model),
+        None => artifact_for_root(&root)?,
+    };
+    let destination = arguments
+        .destination
+        .unwrap_or_else(|| root.join(artifact.directory));
     let mut transport = NativeHttpsTransport;
     if arguments.audit_only {
-        audit_remote(&mut transport)?;
+        audit_remote(artifact, &mut transport)?;
         println!(
-            "DSpark remote audit passed: {OFFICIAL_MODEL_ID}@{OFFICIAL_REVISION}, {OFFICIAL_TENSOR_COUNT} BF16 tensors. No tensor payload downloaded."
+            "DSpark remote audit passed: {}@{}, {} BF16 tensors. No tensor payload downloaded.",
+            artifact.model_id, artifact.revision, artifact.tensor_count
         );
     } else if arguments.check {
-        audit_local(&destination, true)?;
+        audit_local(artifact, &destination, true)?;
         println!(
-            "DSpark local audit passed: {OFFICIAL_REVISION} at {}",
+            "DSpark local audit passed: {}@{} at {}",
+            artifact.model_id,
+            artifact.revision,
             destination.display()
         );
     } else {
-        install(&destination, &mut transport)?;
+        install(artifact, &destination, &mut transport)?;
     }
     Ok(())
 }
 
+/// The draft pinned for the target whose metadata is installed at `root`;
+/// K3's draft when no target metadata is installed yet.
+pub(crate) fn artifact_for_root(root: &Path) -> Result<&'static DSparkArtifact> {
+    let target = crate::setup_k3::installed_target_at(root)?
+        .unwrap_or_else(|| crate::setup_k3::default_target(None));
+    Ok(DSparkArtifact::for_target(target.model))
+}
+
 /// Install DSpark below an explicit model root without consulting process
 /// environment state.
-pub(crate) fn install_at(root: &Path) -> Result<()> {
+pub(crate) fn install_at(root: &Path, artifact: &'static DSparkArtifact) -> Result<()> {
     let mut transport = NativeHttpsTransport;
-    install(&root.join("k3-draft-dspark"), &mut transport)
+    install(artifact, &root.join(artifact.directory), &mut transport)
 }
 
 /// Return the exact logical bytes in the pinned payload and generated
 /// manifest. The zero-byte Spotlight marker needs no additional accounting.
-pub(crate) fn exact_install_bytes() -> Result<u64> {
-    let payload = FILE_SPECS.iter().map(|spec| spec.size).sum::<u64>();
-    let mut manifest = serde_json::to_string_pretty(&expected_manifest()).map_err(|error| {
+pub(crate) fn exact_install_bytes(artifact: &DSparkArtifact) -> Result<u64> {
+    let payload = artifact.files.iter().map(|spec| spec.size).sum::<u64>();
+    let mut manifest = serde_json::to_string_pretty(&expected_manifest(artifact)).map_err(|error| {
         DeltafinError::new(format!("serialize pinned DSpark manifest: {error}"))
     })?;
     manifest.push('\n');
@@ -118,69 +99,78 @@ pub(crate) fn exact_install_bytes() -> Result<u64> {
 /// Credit an installation only after every pinned byte and semantic invariant
 /// has been audited. An absent destination contributes no credit; interrupted
 /// staging remains resumable but is conservatively ignored by capacity plans.
-pub(crate) fn audited_installed_bytes(root: &Path) -> Result<u64> {
-    let destination = root.join("k3-draft-dspark");
+pub(crate) fn audited_installed_bytes(root: &Path, artifact: &'static DSparkArtifact) -> Result<u64> {
+    let destination = root.join(artifact.directory);
     match sys_fs::lstat(&destination) {
         Ok(_) => {
-            audit_local(&destination, true)?;
-            exact_install_bytes()
+            audit_local(artifact, &destination, true)?;
+            exact_install_bytes(artifact)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(io_error("inspect DSpark destination", &destination, error)),
     }
 }
 
-fn default_destination() -> PathBuf {
+fn default_root() -> PathBuf {
     std::env::var_os("DELTAFIN_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        .join("k3-draft-dspark")
 }
 
-fn audit_remote(transport: &mut dyn Transport) -> Result<()> {
+fn tree_url(artifact: &DSparkArtifact) -> String {
+    format!(
+        "https://huggingface.co/api/models/{}/tree/{}?recursive=true&expand=true",
+        artifact.model_id, artifact.revision
+    )
+}
+
+fn audit_remote(artifact: &DSparkArtifact, transport: &mut dyn Transport) -> Result<()> {
     let tree = fetch_bounded(
         transport,
         Request {
-            url: TREE_URL.into(),
+            url: tree_url(artifact),
             range: None,
             user_agent: USER_AGENT,
             timeout: TimeoutPolicy::Metadata,
         },
         MAX_TREE_BYTES,
     )?;
-    validate_tree(&strict_json(&tree, "Hugging Face repository tree")?)?;
-    for spec in FILE_SPECS
+    validate_tree(artifact, &strict_json(&tree, "Hugging Face repository tree")?)?;
+    for spec in artifact
+        .files
         .iter()
         .filter(|spec| spec.name != CHECKPOINT_BASENAME)
     {
-        let payload = fetch_pinned(transport, spec)?;
+        let payload = fetch_pinned(artifact, transport, spec)?;
         if spec.name == "config.json" {
-            validate_official_config_bytes(&payload)?;
+            validate_config_bytes(&payload, artifact)?;
         }
     }
-    let length = fetch_range(transport, &FILE_SPECS[4], 0, 7)?;
+    let checkpoint = artifact.checkpoint_file();
+    let length = fetch_range(artifact, transport, checkpoint, 0, 7)?;
     let header_length = u64::from_le_bytes(
         length
             .as_slice()
             .try_into()
             .map_err(|_| DeltafinError::new("remote Safetensors length prefix is not 8 bytes"))?,
     );
-    if header_length != OFFICIAL_HEADER_BYTES {
+    if header_length != artifact.header_bytes {
         return Err(DeltafinError::new(format!(
-            "remote Safetensors header is {header_length} bytes; expected {OFFICIAL_HEADER_BYTES}"
+            "remote Safetensors header is {header_length} bytes; expected {}",
+            artifact.header_bytes
         )));
     }
-    let header = fetch_range(transport, &FILE_SPECS[4], 8, 8 + header_length - 1)?;
+    let header = fetch_range(artifact, transport, checkpoint, 8, 8 + header_length - 1)?;
     let mut prefix = length;
     prefix.extend_from_slice(&header);
-    validate_official_safetensors_prefix(&prefix)
+    validate_safetensors_prefix(&prefix, artifact)
 }
 
-fn validate_tree(document: &Value) -> Result<()> {
+fn validate_tree(artifact: &DSparkArtifact, document: &Value) -> Result<()> {
     let entries = document
         .as_array()
         .ok_or_else(|| DeltafinError::new("Hugging Face tree response must be a list"))?;
-    let expected: BTreeSet<_> = FILE_SPECS.iter().map(|spec| spec.name).collect();
+    let expected: BTreeSet<_> = artifact.files.iter().map(|spec| spec.name).collect();
     let mut actual = BTreeSet::new();
     for entry in entries {
         let entry = entry
@@ -206,7 +196,7 @@ fn validate_tree(document: &Value) -> Result<()> {
                 "repository tree contains duplicate paths",
             ));
         }
-        let spec = file_spec(path).ok_or_else(|| {
+        let spec = file_spec(artifact, path).ok_or_else(|| {
             DeltafinError::new(format!(
                 "repository allowlist contains unexpected file {path:?}"
             ))
@@ -238,11 +228,15 @@ fn validate_tree(document: &Value) -> Result<()> {
     Ok(())
 }
 
-fn fetch_pinned(transport: &mut dyn Transport, spec: &FileSpec) -> Result<Vec<u8>> {
+fn fetch_pinned(
+    artifact: &DSparkArtifact,
+    transport: &mut dyn Transport,
+    spec: &FileSpec,
+) -> Result<Vec<u8>> {
     let payload = fetch_bounded(
         transport,
         Request {
-            url: file_url(spec.name),
+            url: file_url(artifact, spec.name),
             range: None,
             user_agent: USER_AGENT,
             timeout: TimeoutPolicy::Metadata,
@@ -254,6 +248,7 @@ fn fetch_pinned(transport: &mut dyn Transport, spec: &FileSpec) -> Result<Vec<u8
 }
 
 fn fetch_range(
+    artifact: &DSparkArtifact,
     transport: &mut dyn Transport,
     spec: &FileSpec,
     start: u64,
@@ -266,7 +261,7 @@ fn fetch_range(
     let mut payload = Vec::with_capacity(expected as usize);
     let meta = transport.transfer(
         &Request {
-            url: file_url(spec.name),
+            url: file_url(artifact, spec.name),
             range: Some(ByteRange {
                 start,
                 end: Some(end),
@@ -305,7 +300,11 @@ fn fetch_bounded(transport: &mut dyn Transport, request: Request, maximum: u64) 
     Ok(payload)
 }
 
-fn install(destination: &Path, transport: &mut dyn Transport) -> Result<()> {
+fn install(
+    artifact: &'static DSparkArtifact,
+    destination: &Path,
+    transport: &mut dyn Transport,
+) -> Result<()> {
     let destination = absolute_path(destination)?;
     let parent = destination
         .parent()
@@ -315,7 +314,7 @@ fn install(destination: &Path, transport: &mut dyn Transport) -> Result<()> {
     match sys_fs::lstat(&destination) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
             ensure_spotlight_marker(&destination)?;
-            audit_local(&destination, true)?;
+            audit_local(artifact, &destination, true)?;
             println!(
                 "DSpark is already installed and verified at {}",
                 destination.display()
@@ -331,7 +330,7 @@ fn install(destination: &Path, transport: &mut dyn Transport) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error("inspect DSpark destination", &destination, error)),
     }
-    audit_remote(transport)?;
+    audit_remote(artifact, transport)?;
     let staging = suffix_path(&destination, ".installing")?;
     match sys_fs::lstat(&staging) {
         Ok(_) => require_real_directory(&staging)?,
@@ -351,23 +350,24 @@ fn install(destination: &Path, transport: &mut dyn Transport) -> Result<()> {
         }
     }
     ensure_spotlight_marker(&staging)?;
-    validate_directory_names(&staging, true, false)?;
+    validate_directory_names(artifact, &staging, true, false)?;
     println!(
-        "Installing {OFFICIAL_MODEL_ID}@{OFFICIAL_REVISION} through {}",
+        "Installing {}@{} through {}",
+        artifact.model_id,
+        artifact.revision,
         staging.display()
     );
-    for spec in &FILE_SPECS[..4] {
-        download_pinned_file(spec, &staging, transport)?;
+    for spec in &artifact.files {
+        download_pinned_file(artifact, spec, &staging, transport)?;
     }
-    download_pinned_file(&FILE_SPECS[4], &staging, transport)?;
     let manifest = staging.join(MANIFEST_NAME);
     if sys_fs::lstat(&manifest).is_ok() {
-        audit_local(&staging, true)?;
+        audit_local(artifact, &staging, true)?;
     } else {
-        audit_local(&staging, false)?;
-        write_manifest(&staging)?;
+        audit_local(artifact, &staging, false)?;
+        write_manifest(artifact, &staging)?;
     }
-    audit_local(&staging, true)?;
+    audit_local(artifact, &staging, true)?;
     if sys_fs::lstat(&destination).is_ok() {
         return Err(DeltafinError::new(format!(
             "refusing to publish over path that appeared: {}",
@@ -376,12 +376,13 @@ fn install(destination: &Path, transport: &mut dyn Transport) -> Result<()> {
     }
     rename_noreplace(&staging, &destination)?;
     fsync_directory(parent)?;
-    audit_local(&destination, true)?;
+    audit_local(artifact, &destination, true)?;
     println!("DSpark installed and verified at {}", destination.display());
     Ok(())
 }
 
 fn download_pinned_file(
+    artifact: &'static DSparkArtifact,
     spec: &FileSpec,
     directory: &Path,
     transport: &mut dyn Transport,
@@ -391,7 +392,7 @@ fn download_pinned_file(
         Ok(_) => {
             validate_file(&final_path, spec)?;
             if spec.name == CHECKPOINT_BASENAME {
-                DSparkCheckpoint::open_official(directory)?;
+                DSparkCheckpoint::open(directory, artifact)?;
             }
             return Ok(());
         }
@@ -404,7 +405,7 @@ fn download_pinned_file(
         let (mut target, identity) = open_part_append(&part, start)?;
         let transfer = transport.transfer(
             &Request {
-                url: file_url(spec.name),
+                url: file_url(artifact, spec.name),
                 range: (start > 0).then_some(ByteRange { start, end: None }),
                 user_agent: USER_AGENT,
                 timeout: if spec.name == CHECKPOINT_BASENAME {
@@ -446,7 +447,7 @@ fn download_pinned_file(
     }
     validate_file(&part, spec)?;
     if spec.name == CHECKPOINT_BASENAME {
-        validate_weight_path(&part)?;
+        validate_weight_path(artifact, &part)?;
     }
     publish_hard_link(&part, &final_path, directory)?;
     println!("  {}: verified", spec.name);
@@ -460,17 +461,21 @@ fn rollback_partial(file: &File, path: &Path, length: u64) -> Result<()> {
         .map_err(|error| io_error("fsync rolled-back DSpark partial", path, error))
 }
 
-fn audit_local(directory: &Path, require_manifest: bool) -> Result<()> {
-    validate_directory_names(directory, false, require_manifest)?;
-    for spec in &FILE_SPECS {
+fn audit_local(
+    artifact: &'static DSparkArtifact,
+    directory: &Path,
+    require_manifest: bool,
+) -> Result<()> {
+    validate_directory_names(artifact, directory, false, require_manifest)?;
+    for spec in &artifact.files {
         validate_file(&directory.join(spec.name), spec)?;
     }
-    DSparkConfig::load_official(directory)?;
-    DSparkCheckpoint::open_official(directory)?;
+    DSparkConfig::load(directory, artifact)?;
+    DSparkCheckpoint::open(directory, artifact)?;
     if require_manifest {
         let raw = read_regular_limited(&directory.join(MANIFEST_NAME), MAX_MANIFEST_BYTES)?;
         let actual = strict_json(&raw, MANIFEST_NAME)?;
-        if actual != expected_manifest() {
+        if actual != expected_manifest(artifact) {
             return Err(DeltafinError::new(
                 "local DSpark manifest does not match the pin",
             ));
@@ -479,7 +484,7 @@ fn audit_local(directory: &Path, require_manifest: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_weight_path(path: &Path) -> Result<()> {
+fn validate_weight_path(artifact: &'static DSparkArtifact, path: &Path) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| DeltafinError::new("checkpoint path has no parent"))?;
@@ -487,16 +492,22 @@ fn validate_weight_path(path: &Path) -> Result<()> {
         .file_name()
         .ok_or_else(|| DeltafinError::new("checkpoint path has no filename"))?;
     if temporary_name == CHECKPOINT_BASENAME {
-        DSparkCheckpoint::open_official(parent)?;
+        DSparkCheckpoint::open(parent, artifact)?;
         return Ok(());
     }
-    let raw = read_regular_prefix(path, 8 + OFFICIAL_HEADER_BYTES)?;
-    validate_official_safetensors_prefix(&raw)
+    let raw = read_regular_prefix(path, 8 + artifact.header_bytes)?;
+    validate_safetensors_prefix(&raw, artifact)
 }
 
-fn validate_directory_names(directory: &Path, staging: bool, require_manifest: bool) -> Result<()> {
+fn validate_directory_names(
+    artifact: &DSparkArtifact,
+    directory: &Path,
+    staging: bool,
+    require_manifest: bool,
+) -> Result<()> {
     require_real_directory(directory)?;
-    let mut expected: BTreeSet<OsString> = FILE_SPECS
+    let mut expected: BTreeSet<OsString> = artifact
+        .files
         .iter()
         .map(|spec| OsString::from(spec.name))
         .collect();
@@ -506,7 +517,7 @@ fn validate_directory_names(directory: &Path, staging: bool, require_manifest: b
     let mut allowed = expected.clone();
     allowed.insert(SPOTLIGHT_MARKER.into());
     if staging {
-        for spec in &FILE_SPECS {
+        for spec in &artifact.files {
             allowed.insert(format!("{}.part", spec.name).into());
         }
         allowed.insert(format!("{MANIFEST_NAME}.part").into());
@@ -575,8 +586,9 @@ fn require_size_hash_bytes(spec: &FileSpec, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn expected_manifest() -> Value {
-    let files: serde_json::Map<String, Value> = FILE_SPECS
+fn expected_manifest(artifact: &DSparkArtifact) -> Value {
+    let files: serde_json::Map<String, Value> = artifact
+        .files
         .iter()
         .map(|spec| {
             (
@@ -587,21 +599,21 @@ fn expected_manifest() -> Value {
         .collect();
     json!({
         "format": 1,
-        "repository": OFFICIAL_MODEL_ID,
-        "revision": OFFICIAL_REVISION,
+        "repository": artifact.model_id,
+        "revision": artifact.revision,
         "trust_remote_code": false,
         "files": files,
         "safetensors": {
             "dtype": "BF16",
-            "tensor_count": OFFICIAL_TENSOR_COUNT,
-            "parameter_count": OFFICIAL_PARAMETER_COUNT,
-            "header_size": OFFICIAL_HEADER_BYTES,
+            "tensor_count": artifact.tensor_count,
+            "parameter_count": artifact.parameter_count,
+            "header_size": artifact.header_bytes,
             "vllm_skips": ["confidence_head", "embed_tokens", "lm_head"]
         }
     })
 }
 
-fn write_manifest(directory: &Path) -> Result<()> {
+fn write_manifest(artifact: &DSparkArtifact, directory: &Path) -> Result<()> {
     let final_path = directory.join(MANIFEST_NAME);
     let part = suffix_path(&final_path, ".part")?;
     match sys_fs::lstat(&part) {
@@ -613,7 +625,7 @@ fn write_manifest(directory: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error("inspect manifest partial", &part, error)),
     }
-    let mut payload = serde_json::to_string_pretty(&expected_manifest()).map_err(|error| {
+    let mut payload = serde_json::to_string_pretty(&expected_manifest(artifact)).map_err(|error| {
         DeltafinError::new(format!("serialize pinned DSpark manifest: {error}"))
     })?;
     payload.push('\n');
@@ -684,18 +696,21 @@ fn require_content_range(meta: &ResponseMeta, start: u64, end: u64, total: u64) 
     Ok(())
 }
 
-fn file_url(name: &str) -> String {
+fn file_url(artifact: &DSparkArtifact, name: &str) -> String {
     // The immutable allowlist contains only RFC 3986 unreserved filename
     // characters, so no general-purpose URL encoder is needed or permitted.
     debug_assert!(
         name.bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
     );
-    format!("{BASE_URL}{name}?download=true")
+    format!(
+        "https://huggingface.co/{}/resolve/{}/{name}?download=true",
+        artifact.model_id, artifact.revision
+    )
 }
 
-fn file_spec(name: &str) -> Option<&'static FileSpec> {
-    FILE_SPECS.iter().find(|spec| spec.name == name)
+fn file_spec<'a>(artifact: &'a DSparkArtifact, name: &str) -> Option<&'a FileSpec> {
+    artifact.files.iter().find(|spec| spec.name == name)
 }
 
 fn reject_dangerous(name: &str, label: &str) -> Result<()> {
@@ -813,12 +828,17 @@ fn existing_part_size(path: &Path, maximum: u64) -> Result<u64> {
 }
 
 fn open_part_append(path: &Path, expected_size: u64) -> Result<(File, OpenIdentity)> {
-    let file = Open::new()
+    // Write access, not append: an append-only handle on Windows lacks
+    // FILE_WRITE_DATA, so a rejected response could not be truncated away.
+    // The cursor starts at the verified end, so writes still extend the file.
+    let mut file = Open::new()
         .create(true)
-        .append(true)
+        .write(true)
         .mode(0o600)
         .no_follow()
         .open(path)
+        .map_err(|error| io_error("open partial download safely", path, error))?;
+    file.seek(SeekFrom::End(0))
         .map_err(|error| io_error("open partial download safely", path, error))?;
     let metadata = sys_fs::fstat(&file)
         .map_err(|error| io_error("stat partial download", path, error))?;
@@ -916,6 +936,7 @@ fn io_error(operation: &str, path: &Path, error: std::io::Error) -> DeltafinErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dspark_checkpoint::{DSPARK_ARTIFACTS, K3_DSPARK, K31_DSPARK};
     use std::collections::VecDeque;
     use std::thread;
 
@@ -955,9 +976,10 @@ mod tests {
         }
     }
 
-    fn valid_tree() -> Value {
+    fn valid_tree(artifact: &DSparkArtifact) -> Value {
         Value::Array(
-            FILE_SPECS
+            artifact
+                .files
                 .iter()
                 .map(|spec| {
                     let mut entry = json!({
@@ -976,23 +998,44 @@ mod tests {
 
     #[test]
     fn repository_tree_is_an_exact_data_only_allowlist() {
-        validate_tree(&valid_tree()).unwrap();
-        let mut bad = valid_tree().as_array().unwrap().clone();
-        bad.push(json!({"path": "modeling.py", "type": "file", "size": 1}));
-        assert!(validate_tree(&Value::Array(bad)).is_err());
+        for artifact in DSPARK_ARTIFACTS {
+            validate_tree(artifact, &valid_tree(artifact)).unwrap();
+            let mut bad = valid_tree(artifact).as_array().unwrap().clone();
+            bad.push(json!({"path": "modeling.py", "type": "file", "size": 1}));
+            assert!(validate_tree(artifact, &Value::Array(bad)).is_err());
+        }
+        // One draft's tree never satisfies the other draft's pins.
+        assert!(validate_tree(&K31_DSPARK, &valid_tree(&K3_DSPARK)).is_err());
+        assert!(validate_tree(&K3_DSPARK, &valid_tree(&K31_DSPARK)).is_err());
+    }
+
+    #[test]
+    fn urls_name_each_pinned_revision() {
+        assert_eq!(
+            file_url(&K31_DSPARK, CHECKPOINT_BASENAME),
+            "https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview/resolve/6a2ef20a05efe88aabbf9ecaa12d020c3b0edf94/model.safetensors?download=true"
+        );
+        assert_eq!(
+            tree_url(&K3_DSPARK),
+            "https://huggingface.co/api/models/Inferact/Kimi-K3-DSpark/tree/cf6b8244620e7ea4b0651d214f28e89eac75bed6?recursive=true&expand=true"
+        );
+        assert_ne!(
+            exact_install_bytes(&K3_DSPARK).unwrap(),
+            exact_install_bytes(&K31_DSPARK).unwrap()
+        );
     }
 
     #[test]
     fn fake_transport_stops_before_any_checkpoint_request_on_small_file_corruption() {
-        let tree = serde_json::to_vec(&valid_tree()).unwrap();
+        let tree = serde_json::to_vec(&valid_tree(&K3_DSPARK)).unwrap();
         let mut transport = FakeTransport {
             responses: VecDeque::from([
                 (200, vec![], tree),
-                (200, vec![], vec![0; FILE_SPECS[0].size as usize]),
+                (200, vec![], vec![0; K3_DSPARK.files[0].size as usize]),
             ]),
             requests: Vec::new(),
         };
-        assert!(audit_remote(&mut transport).is_err());
+        assert!(audit_remote(&K3_DSPARK, &mut transport).is_err());
         assert_eq!(transport.requests.len(), 2);
         assert!(
             transport
@@ -1014,7 +1057,7 @@ mod tests {
             responses: VecDeque::from([(200, vec![], vec![0; 8])]),
             requests: Vec::new(),
         };
-        assert!(fetch_range(&mut transport, &FILE_SPECS[4], 0, 7).is_err());
+        assert!(fetch_range(&K3_DSPARK, &mut transport, &K3_DSPARK.files[4], 0, 7).is_err());
         assert_eq!(
             transport.requests[0].range,
             Some(ByteRange {
@@ -1043,7 +1086,7 @@ mod tests {
             responses: VecDeque::from([(200, vec![], b"evil".to_vec())]),
             requests: Vec::new(),
         };
-        assert!(download_pinned_file(&spec, &root, &mut transport).is_err());
+        assert!(download_pinned_file(&K3_DSPARK, &spec, &root, &mut transport).is_err());
         assert_eq!(fs::read(&part).unwrap(), b"keep");
         assert!(!root.join("fixture").exists());
         fs::remove_dir_all(root).unwrap();
@@ -1059,10 +1102,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         crate::sys::fs::symlink("missing", root.join("config.json")).unwrap();
-        assert!(validate_directory_names(&root, true, false).is_err());
+        assert!(validate_directory_names(&K3_DSPARK, &root, true, false).is_err());
         fs::remove_file(root.join("config.json")).unwrap();
         File::create(root.join("payload.pkl")).unwrap();
-        assert!(validate_directory_names(&root, true, false).is_err());
+        assert!(validate_directory_names(&K3_DSPARK, &root, true, false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

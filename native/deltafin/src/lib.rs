@@ -38,6 +38,8 @@ pub mod benchmark;
 #[cfg(feature = "runtime")]
 pub mod cache_warm;
 #[cfg(feature = "runtime")]
+mod calibration;
+#[cfg(feature = "runtime")]
 mod cli;
 #[cfg(feature = "runtime")]
 mod config;
@@ -67,6 +69,8 @@ pub mod experts;
 pub mod inventory;
 #[cfg(feature = "runtime")]
 mod io_priority;
+#[cfg(feature = "runtime")]
+mod load_monitor;
 #[cfg(feature = "runtime")]
 pub mod k3_source;
 #[cfg(feature = "runtime")]

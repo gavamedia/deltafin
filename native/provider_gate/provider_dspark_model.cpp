@@ -162,9 +162,9 @@ void validate_target_io(const DSparkTargetIo& io, const DSparkShape& shape,
           "DSpark shared original target head has invalid storage");
     }
   }
-  if (io.exact_k3 && !shape.is_exact_k3()) {
+  if (io.exact_k3 && !shape.is_exact_production()) {
     throw std::invalid_argument(
-        "DSpark exact target I/O requires exact K3 DSpark geometry");
+        "DSpark exact target I/O requires a pinned production DSpark geometry");
   }
 }
 

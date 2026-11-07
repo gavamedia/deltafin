@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::cli::{
-    BenchmarkArgs, Command, ConvertExpertsScale4Args, ConvertSpineInt8Args, DoctorArgs,
+    BenchmarkArgs, CalibrateArgs, Command, ConvertExpertsScale4Args, ConvertSpineInt8Args, DoctorArgs,
     FetchWeightsArgs, PopulateStorageHomeArgs, SetupArgs, WarmExpertCacheArgs,
 };
 use crate::config::RuntimeConfig;
@@ -81,6 +81,7 @@ fn run() -> Result<()> {
         }
         Command::Upgrade => crate::upgrade::run(),
         Command::Benchmark(arguments) => run_native_benchmark(arguments),
+        Command::Calibrate(arguments) => run_calibration(arguments),
         Command::Setup(arguments) => {
             // Only a completed installation reports the runtime. `--dry-run`
             // promises it created nothing, and `--check` is an offline audit;
@@ -313,10 +314,11 @@ fn run() -> Result<()> {
             let pin_status = engine.status();
             if pin_status.expert_pin_candidates != 0 {
                 eprintln!(
-                    "[expert-pin] candidates={} resident={} ({:.2} GiB) hits={} served-from-ram={:.2} GiB",
+                    "[expert-pin] candidates={} resident={} ({:.2} GiB, {} page-locked) hits={} served-from-ram={:.2} GiB",
                     pin_status.expert_pin_candidates,
                     pin_status.expert_pin_resident_experts,
                     pin_status.expert_pin_resident_bytes as f64 / (1_u64 << 30) as f64,
+                    pin_status.expert_pin_hooked_experts,
                     pin_status.expert_pin_hits,
                     pin_status.expert_pin_served_bytes as f64 / (1_u64 << 30) as f64,
                 );
@@ -360,6 +362,7 @@ fn command_requires_native_runtime_preflight(command: &Command) -> bool {
         Command::Run(_)
         | Command::Serve(_)
         | Command::Benchmark(_)
+        | Command::Calibrate(_)
         | Command::Setup(_)
         | Command::PackSpine(_)
         | Command::SetupDSpark(_)
@@ -422,6 +425,19 @@ fn run_native_benchmark(arguments: BenchmarkArgs) -> Result<()> {
         })?
     );
     require_successful_benchmark(&report)
+}
+
+fn run_calibration(arguments: CalibrateArgs) -> Result<()> {
+    let root = fetch_model_root(arguments.model_root.as_deref())?;
+    let mut options = crate::calibration::CalibrateOptions::new(root);
+    options.knobs = arguments.knobs;
+    options.rounds = arguments.rounds;
+    options.max_new_tokens = arguments.max_new_tokens;
+    options.warmup_steps = arguments.warmup_steps;
+    options.device = arguments.device;
+    options.timeout = Duration::from_nanos(arguments.timeout_ns);
+    options.dry_run = arguments.dry_run;
+    crate::calibration::run(&options)
 }
 
 fn run_populate_storage_home(arguments: PopulateStorageHomeArgs) -> Result<()> {
@@ -632,6 +648,7 @@ fn run_one_shot_setup(arguments: SetupArgs) -> Result<()> {
         workers: arguments.workers,
         include_qwen: arguments.include_qwen,
         mode: arguments.mode,
+        target: arguments.target,
     };
     if arguments.dry_run {
         let plan = crate::one_shot_setup::plan(&options)?;
@@ -840,13 +857,31 @@ fn run_fetch_weights(arguments: FetchWeightsArgs) -> Result<()> {
     };
     let plan = make_weight_plan(&root, &inventory, &arguments, selection, limits)?;
     print_weight_plan(&root, &plan);
+    if let Some(source) = arguments.from_local.as_deref() {
+        println!(
+            "source: local shards in {} (headers are checked against the pinned inventory)",
+            source.display()
+        );
+    }
     if arguments.dry_run {
+        if let Some(source) = arguments.from_local.as_deref() {
+            crate::weight_fetch::verify_local_shards(&inventory, source, limits.workers)?;
+            println!(
+                "local shards match the pinned {} inventory",
+                inventory.source().label
+            );
+        }
         println!("dry run: no directories, files, or network requests were created");
         return Ok(());
     }
 
     let progress = CliWeightProgress::default();
-    let completed = crate::weight_fetch::execute(&plan, &progress)?;
+    let completed = match arguments.from_local.as_deref() {
+        Some(source) => {
+            crate::weight_fetch::execute_from_local(&plan, &inventory, source, &progress)?
+        }
+        None => crate::weight_fetch::execute(&plan, &progress)?,
+    };
     let verification = make_weight_plan(&root, &inventory, &arguments, selection, limits)?;
     if verification.dry_run.resident_files_missing != 0
         || verification.dry_run.expert_files_missing != 0
@@ -939,6 +974,7 @@ fn audit_installed_payload(root: &Path) -> Result<InstalledPayloadAudit> {
         workers: crate::weight_fetch::DEFAULT_PARALLEL_TRANSFERS,
         include_qwen: false,
         mode: crate::one_shot_setup::SetupMode::Auto,
+        target: None,
     };
     let installation = crate::one_shot_setup::audit_installed(&options)?;
 
@@ -1239,7 +1275,24 @@ fn pass_fail(passed: bool) -> &'static str {
 }
 
 /// Run the production command-line application from this process's arguments.
+/// LibTorch's Intel OpenMP keeps its workers spinning for 200 ms after each
+/// parallel region. The runtime hands them work only in short bursts between
+/// reads and uploads, so they spun almost all the time: on a 24-CPU host they
+/// held about 13 cores busy doing nothing, which the expert readers and the
+/// CPU expert pool then lacked. Zero makes them sleep at once. An explicit
+/// `KMP_BLOCKTIME` wins.
+const OPENMP_BLOCKTIME_ENV: &str = "KMP_BLOCKTIME";
+
+fn quiet_idle_openmp_workers() {
+    if std::env::var_os(OPENMP_BLOCKTIME_ENV).is_none() {
+        // SAFETY: called first thing in `main`, before this process starts
+        // any thread or loads the provider that reads the variable.
+        unsafe { std::env::set_var(OPENMP_BLOCKTIME_ENV, "0") };
+    }
+}
+
 pub fn run_from_env() -> ExitCode {
+    quiet_idle_openmp_workers();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

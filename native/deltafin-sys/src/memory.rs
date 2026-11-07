@@ -25,6 +25,13 @@ pub struct SystemMemory {
     pub available_bytes: u64,
     /// The smallest memory limit of the job this process runs in, if any.
     pub job_limit_bytes: Option<u64>,
+    /// The system commit limit: physical memory plus the page files. Every
+    /// committed allocation is charged against it, and under WDDM so is every
+    /// GPU device allocation, so a device allocation can fail with VRAM free
+    /// once committed host memory has used up the limit.
+    pub commit_limit_bytes: u64,
+    /// Commit still available under that limit.
+    pub commit_available_bytes: u64,
 }
 
 /// Snapshot the machine's memory, or `None` if the kernel will not say.
@@ -41,6 +48,8 @@ pub fn system_memory() -> Option<SystemMemory> {
         physical_bytes: status.ullTotalPhys,
         available_bytes: status.ullAvailPhys,
         job_limit_bytes: job_memory_limit(),
+        commit_limit_bytes: status.ullTotalPageFile,
+        commit_available_bytes: status.ullAvailPageFile,
     })
 }
 
