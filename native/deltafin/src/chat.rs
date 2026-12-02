@@ -6,6 +6,8 @@
 //! preventing literal control-token text in a request from changing the XTML
 //! tree.
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value};
 
 use crate::error::{DeltafinError, Result};
@@ -88,7 +90,15 @@ pub fn build_chat_segments(
     messages: &[Value],
     options: &ChatOptions<'_>,
 ) -> Result<Vec<EncodeSegment>> {
-    let messages = normalize_conversation(messages)?;
+    let messages = if messages.iter().any(|message| {
+        message.get("tools").is_some()
+            || message.get("tool_calls").is_some_and(json_truthy)
+            || role(message) == Some("tool")
+    }) {
+        Cow::Owned(normalize_conversation(messages)?)
+    } else {
+        Cow::Borrowed(messages)
+    };
     let tools = options.tools.map(deep_sort);
     let mut response_schema = options
         .response_schema
@@ -100,7 +110,7 @@ pub fn build_chat_segments(
 
     let mut image_state = ImagePromptState::new(options.image_prompts);
     let mut segments = Vec::new();
-    let mut previous_tool_calls: Option<Vec<Value>> = None;
+    let mut previous_tool_calls: Option<&[Value]> = None;
     let mut tool_index = 0usize;
 
     if tools.as_ref().is_some_and(json_truthy) {
@@ -124,7 +134,7 @@ pub fn build_chat_segments(
         );
     }
 
-    for message in &messages {
+    for message in messages.iter() {
         let Some(message) = message.as_object() else {
             continue;
         };
@@ -179,7 +189,6 @@ pub fn build_chat_segments(
                     .map(str::to_owned)
                     .or_else(|| {
                         previous_tool_calls
-                            .as_ref()
                             .and_then(|calls| calls.get(tool_index - 1))
                             .and_then(tool_function)
                             .and_then(|function| function.get("name"))
@@ -206,7 +215,10 @@ pub fn build_chat_segments(
                 end_of_message(&mut segments);
             }
             "assistant" => {
-                previous_tool_calls = message.get("tool_calls").and_then(Value::as_array).cloned();
+                previous_tool_calls = message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice);
                 tool_index = 0;
                 let mut attrs = vec![("role", AttributeValue::Text("assistant"))];
                 if message.get("name").is_some_and(json_truthy) {
@@ -578,7 +590,7 @@ fn normalize_conversation(messages: &[Value]) -> Result<Vec<Value>> {
         .iter()
         .map(normalize_message)
         .collect::<Result<Vec<_>>>()?;
-    normalize_tool_result_messages(&normalized)
+    normalize_tool_result_messages(normalized)
 }
 
 fn normalize_message(message: &Value) -> Result<Value> {
@@ -653,34 +665,30 @@ fn normalize_arguments(function: &mut Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-fn normalize_tool_result_messages(messages: &[Value]) -> Result<Vec<Value>> {
+fn normalize_tool_result_messages(messages: Vec<Value>) -> Result<Vec<Value>> {
     let mut output = Vec::with_capacity(messages.len());
     let mut current_index: FxToolIndex = FxToolIndex::default();
-    let mut cursor = 0;
-    while cursor < messages.len() {
-        let message = &messages[cursor];
-        if role(message) == Some("assistant") {
+    let mut messages = messages.into_iter().peekable();
+    while let Some(message) = messages.next() {
+        if role(&message) == Some("assistant") {
             current_index = message
                 .get("tool_calls")
                 .filter(|calls| json_truthy(calls))
                 .map(tool_call_id_index)
                 .transpose()?
                 .unwrap_or_default();
-            output.push(message.clone());
-            cursor += 1;
+            output.push(message);
             continue;
         }
-        if role(message) != Some("tool") {
-            output.push(message.clone());
-            cursor += 1;
+        if role(&message) != Some("tool") {
+            output.push(message);
             continue;
         }
 
         let mut run = Vec::new();
         let mut unresolved = false;
-        let mut offset = 0usize;
-        while cursor < messages.len() && role(&messages[cursor]) == Some("tool") {
-            let tool_message = &messages[cursor];
+        let mut next_tool = Some(message);
+        while let Some(tool_message) = next_tool {
             let call_id = tool_message
                 .get("tool_call_id")
                 .or_else(|| tool_message.get("id"));
@@ -691,9 +699,8 @@ fn normalize_tool_result_messages(messages: &[Value]) -> Result<Vec<Value>> {
             if matched.is_none() {
                 unresolved = true;
             }
-            run.push((matched, offset, tool_message.clone()));
-            cursor += 1;
-            offset += 1;
+            run.push((matched, run.len(), tool_message));
+            next_tool = messages.next_if(|next| role(next) == Some("tool"));
         }
 
         if unresolved {
@@ -1158,6 +1165,37 @@ mod tests {
         );
         assert!(small_native <= small_sequential.mul_f64(1.20));
         assert!(large_native < large_sequential);
+    }
+
+    #[test]
+    fn chat_template_preserves_tool_result_order_and_names() {
+        let messages = parse(r#"[
+            {"role":"assistant","content":"","tool_calls":[
+                {"id":"first","function":{"name":"alpha","arguments":"{}"}},
+                {"id":"second","function":{"name":"beta","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"second","content":"beta result"},
+            {"role":"tool","tool_call_id":"first","name":"stale","content":"alpha result"},
+            {"role":"user","content":"continue"},
+            {"role":"tool","tool_call_id":"unknown","name":"explicit","content":"unmatched result"},
+            {"role":"tool","tool_call_id":"first","name":"preserved","content":"mixed result"}
+        ]"#);
+        let options = ChatOptions {
+            thinking: false,
+            ..ChatOptions::default()
+        };
+        let segments = build_chat_segments(messages.as_array().unwrap(), &options).unwrap();
+        let rendered = render_segments(&segments);
+        let alpha = rendered.find("tool=\"alpha\" index=\"1\"<|sep|>alpha result").unwrap();
+        let beta = rendered.find("tool=\"beta\" index=\"2\"<|sep|>beta result").unwrap();
+        let user = rendered.find("role=\"user\"<|sep|>continue").unwrap();
+        let unmatched = rendered
+            .find("tool=\"explicit\" index=\"3\"<|sep|>unmatched result")
+            .unwrap();
+        let mixed = rendered
+            .find("tool=\"preserved\" index=\"4\"<|sep|>mixed result")
+            .unwrap();
+        assert!(alpha < beta && beta < user && user < unmatched && unmatched < mixed);
     }
 
     #[test]
