@@ -141,6 +141,10 @@ fn run() -> Result<()> {
         Command::PackSpine(arguments) => crate::pack_command::run(arguments),
         Command::Serve(arguments) => {
             let host = Host::compiled().validate()?;
+            let queue_slots = crate::cli::resolve_generation_queue_slots(
+                arguments.queue_slots,
+                || environment_text("K3_SERVER_QUEUE"),
+            )?;
             let config = RuntimeConfig::from_server(&arguments)?;
             let engine = NativeTargetEngine::bootstrap(&config)?;
             let status = engine.status();
@@ -160,10 +164,6 @@ fn run() -> Result<()> {
             if let Some(note) = status.device_selection_policy.startup_note() {
                 eprintln!("[native-server] {note}");
             }
-            let queue_slots = crate::cli::resolve_generation_queue_slots(
-                arguments.queue_slots,
-                environment_text("K3_SERVER_QUEUE")?.as_deref(),
-            )?;
             let address = socket_address(&arguments.host, arguments.port);
             let server_config = ServerConfig {
                 max_request_body_bytes: arguments.max_request_bytes,

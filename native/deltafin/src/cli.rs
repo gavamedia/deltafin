@@ -1476,16 +1476,16 @@ fn parse_generation_queue_slots(raw: &str) -> Result<usize> {
 
 /// Resolve the serve queue size: an explicit `--queue` wins, the
 /// `K3_SERVER_QUEUE` environment value is the fallback, and its absence means
-/// the documented immediate-429 behavior. A malformed environment value is an
-/// error rather than a silently ignored setting.
+/// the documented immediate-429 behavior. Read the environment only when
+/// there is no explicit flag, and propagate errors from that lookup.
 pub(crate) fn resolve_generation_queue_slots(
     flag: Option<usize>,
-    environment: Option<&str>,
+    environment: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<usize> {
     if let Some(slots) = flag {
         return Ok(slots);
     }
-    match environment {
+    match environment()?.as_deref() {
         None => Ok(0),
         Some(raw) => parse_generation_queue_slots(raw)
             .map_err(|error| DeltafinError::new(format!("K3_SERVER_QUEUE: {error}"))),
@@ -1629,17 +1629,26 @@ mod tests {
 
     #[test]
     fn queue_slots_resolve_from_flag_then_environment_then_immediate_429_default() {
-        assert_eq!(resolve_generation_queue_slots(Some(2), Some("9")).unwrap(), 2);
-        assert_eq!(resolve_generation_queue_slots(None, Some("9")).unwrap(), 9);
-        assert_eq!(resolve_generation_queue_slots(None, None).unwrap(), 0);
-        assert!(resolve_generation_queue_slots(None, Some("many")).is_err());
-        assert!(resolve_generation_queue_slots(None, Some("65")).is_err());
-        // The explicit flag also wins over a malformed environment value:
-        // the operator asked for a specific admission policy on this run.
+        let fallback = |value: &'static str| move || Ok(Some(value.to_owned()));
+        assert_eq!(resolve_generation_queue_slots(Some(2), fallback("9")).unwrap(), 2);
+        assert_eq!(resolve_generation_queue_slots(None, fallback("9")).unwrap(), 9);
+        assert_eq!(resolve_generation_queue_slots(None, || Ok(None)).unwrap(), 0);
+        assert!(resolve_generation_queue_slots(None, fallback("many")).is_err());
+        assert!(resolve_generation_queue_slots(None, fallback("65")).is_err());
+        assert_eq!(resolve_generation_queue_slots(Some(1), fallback("many")).unwrap(), 1);
+
+        // The real environment lookup can itself fail, for example if a Unix
+        // parent process supplied a value that cannot be decoded as UTF-8.
         assert_eq!(
-            resolve_generation_queue_slots(Some(1), Some("many")).unwrap(),
-            1
+            resolve_generation_queue_slots(Some(0), || panic!("explicit flag reads no fallback"))
+                .unwrap(),
+            0
         );
+        let error = resolve_generation_queue_slots(None, || {
+            Err(DeltafinError::new("K3_SERVER_QUEUE must be valid UTF-8 text"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("must be valid UTF-8"));
     }
 
     #[test]
