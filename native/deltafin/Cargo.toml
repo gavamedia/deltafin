@@ -13,6 +13,10 @@ name = "deltafin"
 path = "src/main.rs"
 required-features = ["runtime"]
 
+[[test]]
+name = "cli_command_matrix"
+required-features = ["runtime"]
+
 [lib]
 name = "deltafin"
 path = "src/lib.rs"
