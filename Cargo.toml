@@ -14,7 +14,7 @@ resolver = "2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/gavamedia/deltafin"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [patch.crates-io]
 # Deltafin keeps curl-rust's reviewed FFI surface but replaces curl-sys's

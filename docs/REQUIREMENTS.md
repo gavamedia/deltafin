@@ -8,7 +8,7 @@ follows is handled for you — the manual steps are called out below.
 - **macOS 14+ on Apple Silicon**, or **Linux with glibc 2.28+** on x86-64 or
   aarch64. These floors come from the pinned upstream artifacts the bootstrap
   uses (`macosx_14_0`, `manylinux_2_28`) — not from untested older systems.
-- **Rust 1.85+ and Cargo.**
+- **Rust 1.88+ and Cargo.**
 - **A native C/C++ compiler and archiver** — Clang on macOS, Clang or GCC on
   Linux.
 - **Full Xcode** on macOS, or an ordinary GCC/Clang toolchain on Linux.

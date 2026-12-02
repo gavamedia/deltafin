@@ -75,7 +75,7 @@ best compiled math, then fuse only the shapes that actually win.
    `target/release/deltafin`.
 5. Runtime search paths point at the authenticated native library directory.
 
-Source builds require Rust 1.85+ and a native C/C++ toolchain. macOS builds
+Source builds require Rust 1.88+ and a native C/C++ toolchain. macOS builds
 require full Xcode and the component installed by
 `xcodebuild -downloadComponent MetalToolchain`; release inference loads the
 embedded metallibs and never calls `newLibraryWithSource`. An NVIDIA build
