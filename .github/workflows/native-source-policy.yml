@@ -24,6 +24,8 @@ jobs:
           --test publication_policy
           --test interpreter_boundary_policy
           --test release_policy
+      - name: Test the library without provisioning the native runtime
+        run: cargo test --locked -p deltafin --no-default-features --lib
 
   native-build:
     name: Native build (${{ matrix.os }})
