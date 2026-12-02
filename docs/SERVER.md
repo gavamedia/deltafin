@@ -1,6 +1,6 @@
 # OpenAI-compatible server reference
 
-This is the detailed behavior of `deltafin serve` — which OpenAI API features it accepts, which it refuses, and the automatic speedups it applies. For starting the server, see [the README](README.md).
+This is the detailed behavior of `deltafin serve` — which OpenAI API features it accepts, which it refuses, and the automatic speedups it applies. For starting the server, see [the server quick start](../README.md#4-use-through-an-openai-compatible-server).
 
 ## What requests can include
 
@@ -24,7 +24,13 @@ These OpenAI features are not implemented: non-default `stop` sequences, penalti
 
 A request with nothing to continue is refused the same way. `/v1/completions` needs a non-empty string `prompt` and `/v1/chat/completions` a non-empty `messages` array; an empty, missing or non-string `prompt` (streaming or not) gets an HTTP 400 `invalid_request_error` rather than a retryable 5xx, because retrying cannot help. Whitespace is text and is accepted, and a chat message with empty `content` is still a rendered chat turn. The `deltafin` command line applies the same rule to a raw `--prompt ""` before it loads the model.
 
-The server also generates one answer at a time, on purpose: a second generation request arriving mid-generation receives an OpenAI-shaped HTTP 429 ("busy"), while `/v1/models` and other non-generation requests keep responding normally.
+## Concurrent requests
+
+The server generates one answer at a time. By default, a generation request that arrives mid-generation receives an OpenAI-shaped HTTP 429 with `Retry-After: 1`. The models endpoint remains available during generation.
+
+Set `deltafin serve --queue N` to allow up to `N` requests to wait for the generation slot, from 0 through 64. Waiting requests are served in arrival order. If every waiting slot is occupied, the next request gets the same HTTP 429. `K3_SERVER_QUEUE` is the fallback when the flag is omitted. An explicit `--queue 0` keeps immediate rejection even if that environment variable is set.
+
+A queued client needs enough time for the requests ahead of it and its own generation. On macOS and Linux the server can free a waiting slot when it detects that the client disconnected.
 
 ## Text only, for now
 
