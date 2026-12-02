@@ -39,4 +39,6 @@ Chat requests get the two optimizations that matter most as a conversation grows
 
 ## The exact-response memo
 
-The server keeps a small memory of recent answers, and a new request that is byte-for-byte identical to a remembered one can be answered from it instantly. It defaults to 32 entries and 64 MiB; disable it with `--response-memo-entries 0 --response-memo-bytes 0`. This is exact matching, not semantic caching — change even one token of the prompt and it is a miss.
+The server can replay a recent answer for the same validated generation request. A hit requires the same endpoint kind, prompt or chat messages, effective output token limit, and reasoning effort. JSON whitespace outside strings and the choice of JSON or server-sent events do not affect this match. For example, a streaming completion can reuse a previous JSON answer for the same prompt and token limit.
+
+The memo defaults to 32 entries and 64 MiB. Either `--response-memo-entries 0` or `--response-memo-bytes 0` disables it. Entries that cannot fit are skipped; when the memo fills, it evicts the least recently used entries first.
