@@ -2043,7 +2043,11 @@ fn validate_historical_tool_calls(value: Option<&Value>) -> Result<(), ApiFailur
             ));
         }
         match function.get("arguments") {
-            None | Some(Value::Null | Value::String(_) | Value::Object(_)) => {}
+            None | Some(Value::Null | Value::Object(_)) => {}
+            Some(Value::String(raw)) => {
+                crate::chat::parse_tool_argument_text(raw)
+                    .map_err(|error| ApiFailure::invalid(error.to_string()))?;
+            }
             Some(_) => {
                 return Err(ApiFailure::invalid(
                     "historical tool-call `arguments` must be a JSON object or JSON object string",
@@ -2913,6 +2917,56 @@ mod tests {
                 .max_new_tokens,
             7
         );
+    }
+
+    #[test]
+    fn historical_tool_argument_strings_must_decode_to_an_object_when_valid_json() {
+        let target = RecordingTarget::new();
+        let requests = Arc::clone(&target.requests);
+        let service = service(target);
+        for stream in [false, true] {
+            for arguments in ["[]", "[1]", "42", "true", "null", "\"string\""] {
+                let wire = serde_json::to_vec(&json!({
+                    "stream": stream,
+                    "messages": [{
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{"function": {"name": "lookup", "arguments": arguments}}]
+                    }]
+                }))
+                .unwrap();
+                if !stream {
+                    let response = service.dispatch(
+                        HttpMethod::Post,
+                        "/v1/chat/completions",
+                        &wire,
+                    );
+                    assert_eq!(response.status, 400, "{arguments}");
+                    assert!(requests.lock().unwrap().is_empty());
+                }
+                let Err(error) = service.parse_chat_mode(&wire, stream) else {
+                    panic!("accepted argument string {arguments}");
+                };
+                assert_eq!(error.status, 400);
+                assert_eq!(error.kind, "invalid_request_error");
+                assert!(error.message.contains("arguments"));
+            }
+
+            // The renderer also accepts empty strings and legacy raw
+            // argument blocks. Keep these accepted along with JSON objects.
+            for arguments in ["", " ", "{}", "{legacy}"] {
+                let wire = serde_json::to_vec(&json!({
+                    "stream": stream,
+                    "messages": [{
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{"function": {"name": "lookup", "arguments": arguments}}]
+                    }]
+                }))
+                .unwrap();
+                assert!(service.parse_chat_mode(&wire, stream).is_ok(), "{arguments:?}");
+            }
+        }
     }
 
     #[test]

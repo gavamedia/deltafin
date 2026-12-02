@@ -615,6 +615,18 @@ fn normalize_message(message: &Value) -> Result<Value> {
     Ok(Value::Object(normalized))
 }
 
+/// Distinguish JSON objects from legacy raw argument blocks. Valid JSON
+/// with a different shape cannot be rendered as a tool argument object.
+pub(crate) fn parse_tool_argument_text(raw: &str) -> Result<Option<Map<String, Value>>> {
+    match serde_json::from_str(raw) {
+        Ok(Value::Object(object)) => Ok(Some(object)),
+        Ok(_) => Err(DeltafinError::new(
+            "Kimi K3 tool call arguments must be a JSON object",
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
 fn normalize_arguments(function: &mut Map<String, Value>) -> Result<()> {
     let arguments = function.get("arguments").cloned().unwrap_or(Value::Null);
     match arguments {
@@ -629,17 +641,12 @@ fn normalize_arguments(function: &mut Map<String, Value>) -> Result<()> {
             function.insert("arguments".into(), Value::Object(Map::new()));
             function.remove("_xtml_json_block");
         }
-        Value::String(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(Value::Object(object)) => {
+        Value::String(raw) => match parse_tool_argument_text(&raw)? {
+            Some(object) => {
                 function.insert("arguments".into(), Value::Object(object));
                 function.remove("_xtml_json_block");
             }
-            Ok(_) => {
-                return Err(DeltafinError::new(
-                    "Kimi K3 tool call arguments must be a JSON object",
-                ));
-            }
-            Err(_) => {
+            None => {
                 function.insert("arguments".into(), Value::Object(Map::new()));
                 function.insert("_xtml_json_block".into(), Value::String(raw));
             }
