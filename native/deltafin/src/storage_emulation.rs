@@ -112,6 +112,10 @@ impl DeviceEmulator {
                 .and_then(|value| value.parse::<f64>().ok())
                 .filter(|value| value.is_finite() && *value > 0.0)
                 .ok_or_else(|| invalid("bandwidth must be a positive GB/s value"))?;
+            let bytes_per_second = gbps * 1e9;
+            if !bytes_per_second.is_finite() {
+                return Err(invalid("bandwidth exceeds the representable range"));
+            }
             let mut latency = Duration::ZERO;
             let mut throttle_after_bytes = u64::MAX;
             let mut throttle_factor = 1.0;
@@ -127,15 +131,19 @@ impl DeviceEmulator {
                         .ok_or_else(|| invalid("parameter values must be non-negative numbers"))
                 };
                 match key {
-                    "lat" => latency = Duration::from_secs_f64(number(value)? / 1e3),
+                    "lat" => {
+                        latency = Duration::try_from_secs_f64(number(value)? / 1e3)
+                            .map_err(|_| invalid("latency exceeds the representable duration"))?;
+                    }
                     "throttle" => {
                         let (after, factor) = value
                             .split_once(':')
                             .ok_or_else(|| invalid("throttle=GB:FACTOR"))?;
                         throttle_after_bytes = (number(after)? * 1e9) as u64;
                         throttle_factor = number(factor)?;
-                        if throttle_factor <= 0.0 {
-                            return Err(invalid("throttle factor must be positive"));
+                        let rate = bytes_per_second * throttle_factor;
+                        if !rate.is_finite() || rate <= 0.0 {
+                            return Err(invalid("throttle must produce a finite, positive rate"));
                         }
                     }
                     "fail" => fail_after_bytes = (number(value)? * 1e9) as u64,
@@ -154,7 +162,7 @@ impl DeviceEmulator {
             devices.push(EmulatedDevice {
                 name: name.trim().to_string(),
                 prefixes,
-                bytes_per_second: gbps * 1e9,
+                bytes_per_second,
                 latency,
                 throttle_after_bytes,
                 throttle_factor,
@@ -242,13 +250,24 @@ impl DeviceEmulator {
             device.bytes_per_second
         };
         let start = state.busy_until.map_or(now, |busy| busy.max(now));
-        let busy_until = start + Duration::from_secs_f64(bytes as f64 / rate);
+        let invalid_time = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "emulated read duration is out of range",
+            )
+        };
+        let transfer =
+            Duration::try_from_secs_f64(bytes as f64 / rate).map_err(|_| invalid_time())?;
+        let busy_until = start.checked_add(transfer).ok_or_else(invalid_time)?;
+        let finish = busy_until
+            .checked_add(device.latency)
+            .ok_or_else(invalid_time)?;
         state.busy_until = Some(busy_until);
         state.reserved_bytes += bytes;
         state.jobs += 1;
         Ok(Some(Reservation {
             device: index,
-            finish: busy_until + device.latency,
+            finish,
         }))
     }
 
@@ -313,6 +332,21 @@ pub(crate) fn end(reservation: Option<Reservation>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excessive_latencies_are_configuration_errors() {
+        let error = DeviceEmulator::parse("disk=2,lat=1e30@/model").unwrap_err();
+        assert!(error.to_string().contains("latency"));
+    }
+
+    #[test]
+    fn unrepresentable_transfer_time_does_not_charge_the_device() {
+        let emulator = DeviceEmulator::parse("disk=1e-100@/model").unwrap();
+        assert!(emulator.reserve(Path::new("/model/expert"), 1).is_err());
+        let report = &emulator.report()[0];
+        assert_eq!(report.bytes, 0);
+        assert_eq!(report.jobs, 0);
+    }
 
     #[test]
     fn parses_devices_and_matches_the_longest_prefix() {
