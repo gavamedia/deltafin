@@ -585,39 +585,37 @@ impl<T: AuthoritativeTarget> OpenAiService<T> {
         body: &[u8],
         streaming: bool,
     ) -> Result<ParsedTargetRequest, ApiFailure> {
-        let parsed = ParsedObject::parse(body)?;
-        let object = &parsed.0;
+        let ParsedObject(mut object) = ParsedObject::parse(body)?;
         validate_request_contract(
-            object,
+            &object,
             RequestEndpoint::Completion,
             &self.shared.config.model_id,
         )?;
-        validate_stream_mode(object, streaming)?;
-        validate_single_choice(object)?;
+        validate_stream_mode(&object, streaming)?;
+        validate_single_choice(&object)?;
         // An empty prompt can never be continued; refuse it here as a client
         // error, like an empty chat `messages` array, rather than letting it
         // fail inside the engine as a retryable server error.
-        let prompt = object
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|prompt| !prompt.is_empty())
-            .ok_or_else(|| {
-                ApiFailure::invalid(
+        let prompt = match object.remove("prompt") {
+            Some(Value::String(prompt)) if !prompt.is_empty() => prompt,
+            _ => {
+                return Err(ApiFailure::invalid(
                     "`prompt` must be a non-empty JSON string for native completions",
-                )
-            })?;
+                ));
+            }
+        };
         let max_new_tokens = parse_max_tokens(
-            object,
+            &object,
             self.shared.config.default_completion_tokens,
             self.shared.config.max_new_tokens,
         )?;
         Ok(ParsedTargetRequest {
             request: TargetRequest {
-                prompt: TargetPrompt::Completion(prompt.to_owned()),
+                prompt: TargetPrompt::Completion(prompt),
                 max_new_tokens,
                 reasoning_effort: None,
             },
-            include_usage: parse_stream_usage(object, streaming)?,
+            include_usage: parse_stream_usage(&object, streaming)?,
         })
     }
 
@@ -631,21 +629,19 @@ impl<T: AuthoritativeTarget> OpenAiService<T> {
         body: &[u8],
         streaming: bool,
     ) -> Result<ParsedTargetRequest, ApiFailure> {
-        let parsed = ParsedObject::parse(body)?;
-        let object = &parsed.0;
-        validate_request_contract(object, RequestEndpoint::Chat, &self.shared.config.model_id)?;
-        validate_stream_mode(object, streaming)?;
-        validate_single_choice(object)?;
-        let values = object
-            .get("messages")
-            .and_then(Value::as_array)
-            .filter(|messages| !messages.is_empty())
-            .ok_or_else(|| ApiFailure::invalid("`messages` must be a non-empty JSON array"))?;
+        let ParsedObject(mut object) = ParsedObject::parse(body)?;
+        validate_request_contract(&object, RequestEndpoint::Chat, &self.shared.config.model_id)?;
+        validate_stream_mode(&object, streaming)?;
+        validate_single_choice(&object)?;
+        let values = match object.remove("messages") {
+            Some(Value::Array(messages)) if !messages.is_empty() => messages,
+            _ => return Err(ApiFailure::invalid("`messages` must be a non-empty JSON array")),
+        };
         let mut messages = Vec::with_capacity(values.len());
         for value in values {
-            let source = value
-                .as_object()
-                .ok_or_else(|| ApiFailure::invalid("every chat message must be an object"))?;
+            let Value::Object(mut source) = value else {
+                return Err(ApiFailure::invalid("every chat message must be an object"));
+            };
             let role = source
                 .get("role")
                 .and_then(Value::as_str)
@@ -653,10 +649,13 @@ impl<T: AuthoritativeTarget> OpenAiService<T> {
                 .ok_or_else(|| {
                     ApiFailure::invalid("every chat message must have a non-empty string `role`")
                 })?;
-            validate_chat_message_contract(source, role)?;
+            validate_chat_message_contract(&source, role)?;
+            let role = role.to_owned();
+            // Keep the same removal order so the remaining fields retain the
+            // same order in the exact-response memo key.
+            source.remove("role");
             let content = source
-                .get("content")
-                .cloned()
+                .remove("content")
                 .ok_or_else(|| ApiFailure::invalid("every chat message must include `content`"))?;
             if !matches!(content, Value::String(_) | Value::Array(_) | Value::Null) {
                 return Err(ApiFailure::invalid(
@@ -664,17 +663,14 @@ impl<T: AuthoritativeTarget> OpenAiService<T> {
                 ));
             }
             validate_text_only_chat_content(&content)?;
-            let mut additional_fields = source.clone();
-            additional_fields.remove("role");
-            additional_fields.remove("content");
             messages.push(ChatMessage {
-                role: role.to_owned(),
+                role,
                 content,
-                additional_fields,
+                additional_fields: source,
             });
         }
         let max_new_tokens = parse_max_tokens(
-            object,
+            &object,
             self.shared.config.default_chat_tokens,
             self.shared.config.max_new_tokens,
         )?;
@@ -684,7 +680,7 @@ impl<T: AuthoritativeTarget> OpenAiService<T> {
                 max_new_tokens,
                 reasoning_effort: parse_reasoning_effort(object.get("reasoning_effort"))?,
             },
-            include_usage: parse_stream_usage(object, streaming)?,
+            include_usage: parse_stream_usage(&object, streaming)?,
         })
     }
 
@@ -1656,11 +1652,10 @@ impl ParsedObject {
     fn parse(body: &[u8]) -> Result<Self, ApiFailure> {
         let value: Value = serde_json::from_slice(body)
             .map_err(|_| ApiFailure::invalid("request body must be valid JSON"))?;
-        value
-            .as_object()
-            .cloned()
-            .map(Self)
-            .ok_or_else(|| ApiFailure::invalid("request body must be a JSON object"))
+        match value {
+            Value::Object(object) => Ok(Self(object)),
+            _ => Err(ApiFailure::invalid("request body must be a JSON object")),
+        }
     }
 }
 
