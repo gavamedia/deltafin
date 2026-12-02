@@ -179,7 +179,8 @@ fn run() -> Result<()> {
                 OpenAiHttpServer::bind(&address, engine, server_config).map_err(|error| {
                     DeltafinError::new(format!("bind native OpenAI server at {address}: {error}"))
                 })?;
-            eprintln!("[native-server] OpenAI-compatible API listening at http://{address}/v1");
+            let bound_address = server.listener().server_addr();
+            eprintln!("[native-server] OpenAI-compatible API listening at http://{bound_address}/v1");
             if queue_slots == 0 {
                 eprintln!(
                     "[native-server] admission: one generation at a time; a concurrent request gets an immediate 429 (--queue N allows waiting)"
