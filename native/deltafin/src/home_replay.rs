@@ -76,22 +76,57 @@ fn load_decode_windows(path: &Path, rows: usize) -> Vec<Vec<BTreeMap<u32, Vec<u1
             .or_default()
             .insert(layer as u32, ids);
     }
+    assert!(rows > 0, "replay window width must be positive");
     let mut windows = Vec::new();
     for run in runs {
-        let decode: Vec<_> = run
-            .into_iter()
-            .filter(|(step, layers)| {
-                *step > 0
-                    && layers.len() == K3_MOE_LAYER_LAST as usize
-                    && layers.values().all(|ids| ids.len() == 16)
-            })
-            .map(|(_, layers)| layers)
-            .collect();
-        for chunk in decode.chunks_exact(rows) {
-            windows.push(chunk.to_vec());
+        let mut window = Vec::new();
+        let mut previous_step = None;
+        for (step, layers) in run {
+            if step == 0
+                || layers.len() != K3_MOE_LAYER_LAST as usize
+                || layers.values().any(|ids| ids.len() != 16)
+            {
+                window.clear();
+                previous_step = None;
+                continue;
+            }
+            if previous_step.is_some_and(|previous| step - previous != 1) {
+                window.clear();
+            }
+            previous_step = Some(step);
+            window.push(layers);
+            if window.len() == rows {
+                windows.push(std::mem::take(&mut window));
+            }
         }
     }
     windows
+}
+
+#[test]
+fn replay_windows_do_not_bridge_missing_or_incomplete_decode_steps() {
+    let path = std::env::temp_dir().join(format!("deltafin-replay-{}.jsonl", std::process::id()));
+    let mut records = Vec::new();
+    for (step, layer_count) in [(1, 92), (2, 91), (3, 92), (4, 92), (7, 92)] {
+        for layer in 1..=layer_count {
+            records.push(
+                serde_json::json!({
+                    "step": step,
+                    "layer": layer,
+                    "ids": vec![step; 16],
+                })
+                .to_string(),
+            );
+        }
+    }
+    fs::write(&path, records.join("\n")).unwrap();
+    let windows = load_decode_windows(&path, 2);
+    fs::remove_file(path).unwrap();
+    let steps: Vec<_> = windows
+        .iter()
+        .map(|window| [window[0][&1][0], window[1][&1][0]])
+        .collect();
+    assert_eq!(steps, vec![[3, 4]]);
 }
 
 /// One whole-file deferred read plan per transformer layer's spine tensors.
