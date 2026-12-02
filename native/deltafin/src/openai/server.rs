@@ -434,20 +434,10 @@ impl<T: AuthoritativeTarget> OpenAiService<T> {
             (HttpMethod::Post, "/v1/chat/completions" | "/chat/completions") => {
                 self.chat_completion(body, client)
             }
-            (
-                _,
-                "/v1/models"
-                | "/models"
-                | "/v1/completions"
-                | "/completions"
-                | "/v1/chat/completions"
-                | "/chat/completions",
-            ) => ApiFailure::new(
-                405,
-                "method_not_allowed",
-                "method is not allowed for this endpoint",
-            )
-            .into_response(),
+            (_, "/v1/models" | "/models") => WireResponse::method_not_allowed("GET"),
+            (_, path) if StreamKind::for_path(path).is_some() => {
+                WireResponse::method_not_allowed("POST")
+            }
             _ => ApiFailure::new(404, "not_found", "endpoint not found").into_response(),
         }
     }
@@ -1488,6 +1478,7 @@ struct WireResponse {
     body: Vec<u8>,
     close_connection: bool,
     retry_after_seconds: Option<u64>,
+    allowed_method: Option<&'static str>,
     settle_target: bool,
 }
 
@@ -1501,6 +1492,7 @@ impl WireResponse {
             body: serde_json::to_vec(&value).expect("JSON value serialization"),
             close_connection: false,
             retry_after_seconds: None,
+            allowed_method: None,
             settle_target: false,
         }
     }
@@ -1508,6 +1500,17 @@ impl WireResponse {
     fn target_json(status: u16, value: Value, settle_target: bool) -> Self {
         let mut response = Self::json(status, value);
         response.settle_target = settle_target;
+        response
+    }
+
+    fn method_not_allowed(allowed_method: &'static str) -> Self {
+        let mut response = ApiFailure::new(
+            405,
+            "method_not_allowed",
+            "method is not allowed for this endpoint",
+        )
+        .into_response();
+        response.allowed_method = Some(allowed_method);
         response
     }
 
@@ -1522,6 +1525,11 @@ impl WireResponse {
                 Header::from_bytes("X-Content-Type-Options", "nosniff")
                     .expect("static HTTP header"),
             );
+        if let Some(method) = self.allowed_method {
+            response.add_header(
+                Header::from_bytes("Allow", method).expect("static HTTP header"),
+            );
+        }
         if self.close_connection {
             // A rejected oversized request can still have unread bytes.  Do
             // not let them become the apparent start of another request on a
@@ -3018,6 +3026,40 @@ mod tests {
         assert!(headers.contains("Connection: close\r\n"));
         let body: Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["error"]["code"], "server_busy");
+    }
+
+    #[test]
+    fn method_not_allowed_advertises_the_supported_method_for_each_route() {
+        let target = RecordingTarget::new();
+        let requests = Arc::clone(&target.requests);
+        let service = service(target);
+        for (method, routes, allowed) in [
+            (HttpMethod::Post, &["/v1/models", "/models"][..], "GET"),
+            (
+                HttpMethod::Get,
+                &[
+                    "/v1/completions",
+                    "/completions",
+                    "/v1/chat/completions",
+                    "/chat/completions",
+                ][..],
+                "POST",
+            ),
+        ] {
+            for path in routes {
+                let response = service.dispatch(method, path, b"{}");
+                assert_eq!(response.status, 405, "{path}");
+                assert_eq!(body(&response)["error"]["code"], "method_not_allowed");
+                let http = response.into_tiny_http();
+                assert!(
+                    http.headers().iter().any(|header| {
+                        header.field.equiv("Allow") && header.value.as_str() == allowed
+                    }),
+                    "missing Allow: {allowed} on {path}"
+                );
+            }
+        }
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     #[test]
