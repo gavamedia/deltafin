@@ -33,6 +33,23 @@ Command Line Tools alone are not enough. Install it once:
 xcodebuild -downloadComponent MetalToolchain
 ```
 
+## Manual: Windows x86-64 native build
+
+Use Rust's `x86_64-pc-windows-msvc` toolchain and install Visual Studio Build
+Tools with the MSVC x64/x86 C++ tools and a Windows SDK. Cargo discovers the
+MSVC tools from the installation or the active Developer Command Prompt.
+Run the following from the checkout root:
+
+```text
+cargo build --locked --release
+target/release/deltafin.exe doctor --runtime-only
+```
+
+The bootstrap retrieves the pinned CPU LibTorch artifact for Windows and the
+build deploys its DLLs beside the executable. The runtime-only check audits the
+native build before you download model weights. The Windows CI tests the MSVC
+build and CPU provider path. The CUDA directions below are for Linux.
+
 ## Manual: NVIDIA/CUDA builds
 
 Deltafin does **not** install CUDA for you, and its pinned CPU runtime is not
