@@ -760,6 +760,11 @@ impl<T: AuthoritativeTarget> OpenAiService<T> {
             model: &self.shared.config.model_id,
         };
         let mut writer = request.into_writer();
+        let memo_text_limit = if self.shared.config.response_memo_entries == 0 {
+            0
+        } else {
+            self.shared.config.response_memo_bytes
+        };
         let generated = stream_target_to_writer(
             &mut *target,
             &parsed.request,
@@ -769,8 +774,9 @@ impl<T: AuthoritativeTarget> OpenAiService<T> {
             &version,
             &mut writer,
             client,
+            memo_text_limit,
         );
-        if let Ok(output) = &generated
+        if let Ok(Some(output)) = &generated
             && let Ok(mut memo) = self.shared.response_memo.lock()
         {
             memo.put(mode, &parsed.request, output);
@@ -1299,46 +1305,64 @@ impl<W: Write> TargetDeltaSink for SsePublisher<'_, W> {
     }
 }
 
-struct CapturingSseSink<'publisher, 'writer, W> {
-    publisher: &'publisher mut SsePublisher<'writer, W>,
+struct CapturedOutput {
     content: String,
     reasoning: String,
+    remaining_bytes: usize,
+}
+
+struct CapturingSseSink<'publisher, 'writer, W> {
+    publisher: &'publisher mut SsePublisher<'writer, W>,
+    captured: Option<CapturedOutput>,
 }
 
 impl<'publisher, 'writer, W> CapturingSseSink<'publisher, 'writer, W> {
-    fn new(publisher: &'publisher mut SsePublisher<'writer, W>) -> Self {
+    fn new(publisher: &'publisher mut SsePublisher<'writer, W>, text_limit: usize) -> Self {
         Self {
             publisher,
-            content: String::new(),
-            reasoning: String::new(),
+            captured: (text_limit != 0).then_some(CapturedOutput {
+                content: String::new(),
+                reasoning: String::new(),
+                remaining_bytes: text_limit,
+            }),
         }
     }
 
-    fn into_output(self, summary: TargetStreamSummary) -> TargetOutput {
-        let mut output = TargetOutput::target_verified(self.content, summary.finish_reason());
-        if !self.reasoning.is_empty() {
-            output = output.with_reasoning_content(self.reasoning);
+    fn into_output(self, summary: TargetStreamSummary) -> Option<TargetOutput> {
+        let captured = self.captured?;
+        let mut output = TargetOutput::target_verified(captured.content, summary.finish_reason());
+        if !captured.reasoning.is_empty() {
+            output = output.with_reasoning_content(captured.reasoning);
         }
         if let Some(usage) = summary.usage() {
             output = output.with_usage(usage);
         }
-        output
+        Some(output)
     }
 }
 
 impl<W: Write> TargetDeltaSink for CapturingSseSink<'_, '_, W> {
     fn publish_target_delta(&mut self, delta: TargetDelta) -> io::Result<()> {
-        let channel = delta.channel();
-        let text = delta.text().to_owned();
-        self.publisher.publish_target_delta(delta)?;
-        match channel {
-            TargetDeltaChannel::Content => self.content.push_str(&text),
-            TargetDeltaChannel::ReasoningContent if self.publisher.kind == StreamKind::Chat => {
-                self.reasoning.push_str(&text);
+        if let Some(captured) = &mut self.captured {
+            let destination = match delta.channel() {
+                TargetDeltaChannel::Content => Some(&mut captured.content),
+                TargetDeltaChannel::ReasoningContent if self.publisher.kind == StreamKind::Chat => {
+                    Some(&mut captured.reasoning)
+                }
+                TargetDeltaChannel::ReasoningContent => None,
+            };
+            if let Some(destination) = destination {
+                if let Some(remaining) = captured.remaining_bytes.checked_sub(delta.text().len()) {
+                    destination.push_str(delta.text());
+                    captured.remaining_bytes = remaining;
+                } else {
+                    // The text alone exceeds the memo's total budget, so no
+                    // complete entry can fit. Continue publishing the stream.
+                    self.captured = None;
+                }
             }
-            TargetDeltaChannel::ReasoningContent => {}
         }
-        Ok(())
+        self.publisher.publish_target_delta(delta)
     }
 }
 
@@ -1387,7 +1411,8 @@ fn stream_target_to_writer<T: AuthoritativeTarget, W: Write>(
     http_version: &str,
     writer: &mut W,
     client: &ClientPresence,
-) -> io::Result<TargetOutput> {
+    memo_text_limit: usize,
+) -> io::Result<Option<TargetOutput>> {
     write_stream_headers(writer, http_version)?;
     let mut publisher = SsePublisher {
         writer,
@@ -1397,7 +1422,7 @@ fn stream_target_to_writer<T: AuthoritativeTarget, W: Write>(
     };
     publisher.begin()?;
     let mut finalizer = StreamFinalizer::new(target);
-    let mut capture = CapturingSseSink::new(&mut publisher);
+    let mut capture = CapturingSseSink::new(&mut publisher, memo_text_limit);
     let summary = match finalizer
         .target()
         .generate_target_stream(request, &mut capture, client)
@@ -3268,6 +3293,44 @@ mod tests {
     }
 
     #[test]
+    fn streaming_memo_limit_leaves_the_complete_client_response_unchanged() {
+        // The reasoning and answer share a byte budget, including UTF-8
+        // bytes. At 8 bytes the second delta no longer fits.
+        let stream = |memo_text_limit| {
+            let mut target = StreamingTarget::successful(vec![
+                TargetDelta::target_verified_reasoning("ré"),
+                TargetDelta::target_verified_content("answer"),
+            ]);
+            let mut wire = Vec::new();
+            let candidate = stream_target_to_writer(
+                &mut target,
+                &completion_request(),
+                StreamKind::Chat,
+                true,
+                &fixed_identity(),
+                "1.1",
+                &mut wire,
+                &ClientPresence::assumed_present(),
+                memo_text_limit,
+            )
+            .unwrap();
+            assert_eq!(target.publications, [StreamPublication::Complete]);
+            assert_eq!(sse_data_lines(&wire).last(), Some(&"[DONE]"));
+            (candidate, wire)
+        };
+
+        let (captured, complete_wire) = stream(9);
+        let captured = captured.unwrap();
+        assert_eq!(captured.reasoning_content(), Some("ré"));
+        assert_eq!(captured.text(), "answer");
+        for limit in [0, 8] {
+            let (candidate, wire) = stream(limit);
+            assert!(candidate.is_none(), "nothing should be memoized at limit {limit}");
+            assert_eq!(wire, complete_wire);
+        }
+    }
+
+    #[test]
     fn completion_sse_wire_has_deltas_finish_usage_and_done() {
         let mut target = StreamingTarget::successful(vec![
             TargetDelta::target_verified_content("A"),
@@ -3284,6 +3347,7 @@ mod tests {
             "1.1",
             &mut wire,
             &ClientPresence::assumed_present(),
+            DEFAULT_RESPONSE_MEMO_BYTES,
         )
         .unwrap();
 
@@ -3335,6 +3399,7 @@ mod tests {
             "1.1",
             &mut wire,
             &ClientPresence::assumed_present(),
+            DEFAULT_RESPONSE_MEMO_BYTES,
         )
         .unwrap();
 
@@ -3396,6 +3461,7 @@ mod tests {
             "1.1",
             &mut writer,
             &ClientPresence::assumed_present(),
+            DEFAULT_RESPONSE_MEMO_BYTES,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
@@ -3420,6 +3486,7 @@ mod tests {
             "1.1",
             &mut wire,
             &ClientPresence::assumed_present(),
+            DEFAULT_RESPONSE_MEMO_BYTES,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Other);
